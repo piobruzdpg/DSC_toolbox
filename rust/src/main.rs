@@ -1,3 +1,4 @@
+mod i18n;
 mod io_export;
 mod models;
 mod processing;
@@ -9,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
-use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, VLine};
+use egui_plot::{Corner, HLine, Legend, Line, LineStyle, Plot, PlotPoints, VLine};
 use rfd::FileDialog;
+
+use i18n::{dir_label, tr, Lang};
 
 use io_export::{
     load_dsc_project, load_session, save_dsc_project, save_full_report, save_overlay_csv,
@@ -271,6 +274,7 @@ struct DscApp {
     proj_selected_analysis_id: Option<u64>,
 
     // UI state
+    lang: Lang,
     active_tab: ViewTab,
     pick_mode: PickMode,
     pick_first_t: Option<f64>,
@@ -328,24 +332,25 @@ impl Default for DscApp {
             processed: None,
             fit_result: None,
             results_table: Vec::new(),
-            overlay_tabs: vec![OverlayTab::new("Overlay 1")],
+            overlay_tabs: vec![OverlayTab::new("Nakładka 1")],
             active_overlay_idx: 0,
             overlay_heat_only: true,
             overlay_next_color: 0,
-            project_name: "Untitled Project".into(),
+            project_name: "Projekt DSC".into(),
             project_scans: Vec::new(),
             project_analyses: Vec::new(),
             active_analysis_id: None,
             show_project_explorer: false,
             proj_selected_folder: None,
             proj_selected_analysis_id: None,
+            lang: Lang::Pl,
             active_tab: ViewTab::Raw,
             pick_mode: PickMode::None,
             pick_first_t: None,
             dark_mode: true,
             reset_plots: false,
             show_about: false,
-            status_msg: "Ready. Open a Nano DSC (.dsc) or CSV/TXT scan file.".into(),
+            status_msg: "Gotowe. Otwórz plik Nano DSC (.dsc), projekt .csc/.dscproj lub CSV/TXT.".into(),
             error_msg: None,
             info_msg: None,
         };
@@ -1641,13 +1646,14 @@ impl DscApp {
 
 impl eframe::App for DscApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let lang = self.lang;
         if self.pick_mode != PickMode::None && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.pick_mode = PickMode::None;
             self.pick_first_t = None;
-            self.status_msg = "Selection cancelled.".into();
+            self.status_msg = tr(lang, "Selection cancelled.", "Anulowano zaznaczanie.").into();
         }
         if let Some(err) = self.error_msg.clone() {
-            egui::Window::new("Error")
+            egui::Window::new(tr(lang, "Error", "Błąd"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1673,19 +1679,35 @@ impl eframe::App for DscApp {
                 });
         }
         if self.show_about {
-            egui::Window::new("About DSC Toolbox 2.3.0")
+            egui::Window::new(tr(lang, "About DSC Toolbox 2.4.0", "O programie DSC Toolbox 2.4.0"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.3.0 (Rust Edition)").strong());
-                    ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), .dscproj & ASCII");
-                    ui.label("19 models: Two-State, Scaled (Aw), ΔCp, 2×/3× Deconv., 3-State Seq., Dimer, Irreversible, 2-Step Irrev., Lumry–Eyring, Zimm–Bragg");
+                    ui.label(egui::RichText::new("DSC Toolbox v2.4.0 (Rust Edition)").strong());
+                    ui.label(tr(
+                        lang,
+                        "Native reader for TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), .dscproj & ASCII",
+                        "Natywny odczyt plików TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), .dscproj i ASCII",
+                    ));
+                    ui.label(tr(
+                        lang,
+                        "19 models: Two-State, Scaled (Aw), ΔCp, 2×/3× Deconv., 3-State Seq., Dimer, Irreversible, 2-Step Irrev., Lumry–Eyring, Zimm–Bragg",
+                        "19 modeli: dwustanowy, skalowany (Aw), ΔCp, dekonwolucja 2×/3×, trójstanowy, dimer, nieodwracalny, 2-etapowy, Lumry–Eyring, Zimm–Bragg",
+                    ));
                     ui.add_space(4.0);
-                    ui.label("Author: Piotr Bruździak, Gdańsk University of Technology");
-                    ui.label("Contact: piotr.bruzdziak@pg.edu.pl");
+                    ui.label(tr(
+                        lang,
+                        "Author: Piotr Bruździak, Gdańsk University of Technology",
+                        "Autor: Piotr Bruździak, Politechnika Gdańska",
+                    ));
+                    ui.label(tr(
+                        lang,
+                        "Contact: piotr.bruzdziak@pg.edu.pl",
+                        "Kontakt: piotr.bruzdziak@pg.edu.pl",
+                    ));
                     ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
+                    if ui.button(tr(lang, "Close", "Zamknij")).clicked() {
                         self.show_about = false;
                     }
                 });
@@ -1696,14 +1718,21 @@ impl eframe::App for DscApp {
             ui.horizontal(|ui| {
                 ui.label(&self.status_msg);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let lbl = if self.dark_mode { "Light" } else { "Dark" };
+                    let lbl = if self.dark_mode {
+                        tr(lang, "Light", "Jasny")
+                    } else {
+                        tr(lang, "Dark", "Ciemny")
+                    };
                     if ui.small_button(lbl).clicked() {
                         self.dark_mode = !self.dark_mode;
                         apply_theme(ctx, self.dark_mode);
                     }
-                    if ui.small_button("About").clicked() {
+                    if ui.small_button(tr(lang, "About", "O programie")).clicked() {
                         self.show_about = true;
                     }
+                    ui.separator();
+                    ui.selectable_value(&mut self.lang, Lang::En, "EN");
+                    ui.selectable_value(&mut self.lang, Lang::Pl, "PL");
                 });
             });
         });
@@ -1711,557 +1740,773 @@ impl eframe::App for DscApp {
         // Left scrollable control panel
         egui::SidePanel::left("controls")
             .resizable(true)
-            .default_width(320.0)
-            .min_width(275.0)
+            .default_width(325.0)
+            .min_width(280.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("DSC Toolbox 2.3.0");
+                    ui.heading("DSC Toolbox 2.4.0");
                     ui.separator();
 
                     // 1. Data Loading
-                    egui::CollapsingHeader::new(egui::RichText::new("1. Data Loading (.dsc / CSV)").strong())
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("Open Sample...").clicked() {
-                                    if let Some(p) = Self::open_file_dialog("Open Sample Scan") {
-                                        self.load_sample_from_path(p);
-                                    }
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(tr(
+                            lang,
+                            "1. Data Loading (.dsc / CSV)",
+                            "1. Wczytywanie danych (.dsc / CSV)",
+                        ))
+                        .strong(),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button(tr(lang, "Open Sample...", "Otwórz próbkę...")).clicked() {
+                                if let Some(p) = Self::open_file_dialog(tr(
+                                    lang,
+                                    "Open Sample Scan",
+                                    "Otwórz skan próbki",
+                                )) {
+                                    self.load_sample_from_path(p);
                                 }
-                                if ui.button("Open Buffer...").clicked() {
-                                    if let Some(p) = Self::open_file_dialog("Open Buffer Scan") {
-                                        self.load_buffer_from_path(p);
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button("Project Explorer")
-                                    .on_hover_text("Open the separate Project Explorer window (folders, independent analyses, and .dscproj archive)")
-                                    .clicked()
-                                {
-                                    self.show_project_explorer = true;
-                                }
-                                if ui
-                                    .button("Open .csc...")
-                                    .on_hover_text("Open a NanoAnalyze .csc project file in a dedicated Explorer window")
-                                    .clicked()
-                                {
-                                    self.open_csc_dialog();
-                                }
-                                if self.csc_project.is_some()
-                                    && ui.small_button("CSC").clicked()
-                                {
-                                    self.show_csc_explorer = true;
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("CSV Temp:");
-                                egui::ComboBox::from_id_salt("csv_temp_unit")
-                                    .width(50.0)
-                                    .selected_text(self.sample_temp_unit.label())
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.sample_temp_unit, TempUnit::Celsius, "°C");
-                                        ui.selectable_value(&mut self.sample_temp_unit, TempUnit::Kelvin, "K");
-                                    });
-                                ui.label("Unit:");
-                                egui::ComboBox::from_id_salt("sig_unit")
-                                    .width(105.0)
-                                    .selected_text(self.sample_signal_unit.short())
-                                    .show_ui(ui, |ui| {
-                                        for u in SignalUnit::ALL {
-                                            ui.selectable_value(&mut self.sample_signal_unit, u, u.label());
-                                        }
-                                    });
-                            });
-
-                            if !self.sample_scans.is_empty() {
-                                let cur_lbl = self
-                                    .current_sample()
-                                    .map(|s| format!("{} {} ({} pts)", s.label, s.direction_str(), s.temp_c.len()))
-                                    .unwrap_or_default();
-                                egui::ComboBox::from_label("Sample scan")
-                                    .width(210.0)
-                                    .selected_text(cur_lbl)
-                                    .show_ui(ui, |ui| {
-                                        for i in 0..self.sample_scans.len() {
-                                            let s = &self.sample_scans[i];
-                                            let (lo, hi) = s.temp_bounds();
-                                            let txt = format!(
-                                                "{} {} [{:.0}–{:.0}°C, {} pts]",
-                                                s.label,
-                                                s.direction_str(),
-                                                lo,
-                                                hi,
-                                                s.temp_c.len()
-                                            );
-                                            if ui.selectable_value(&mut self.sample_idx, i, txt).clicked() {
-                                                self.apply_metadata_from_sample();
-                                                self.suggest_temp_ranges_from_sample();
-                                                self.processed = None;
-                                                self.fit_result = None;
-                                            }
-                                        }
-                                    });
                             }
-
-                            if ui
-                                .checkbox(
-                                    &mut self.use_sample_scan_as_buffer,
-                                    "Use another scan from sample as buffer / rescan",
-                                )
-                                .changed()
-                                && !self.sample_scans.is_empty()
-                            {
-                                self.run_processing_soft(false);
-                            }
-                            if self.use_sample_scan_as_buffer && self.sample_scans.len() > 1 {
-                                let cur_lbl = self
-                                    .sample_scans
-                                    .get(self.buffer_from_sample_idx)
-                                    .map(|s| format!("{} {}", s.label, s.direction_str()))
-                                    .unwrap_or_default();
-                                egui::ComboBox::from_label("Rescan ref")
-                                    .width(200.0)
-                                    .selected_text(cur_lbl)
-                                    .show_ui(ui, |ui| {
-                                        for i in 0..self.sample_scans.len() {
-                                            if i == self.sample_idx {
-                                                continue;
-                                            }
-                                            let s = &self.sample_scans[i];
-                                            let txt = format!("{} {} ({} pts)", s.label, s.direction_str(), s.temp_c.len());
-                                            if ui.selectable_value(&mut self.buffer_from_sample_idx, i, txt).clicked() {
-                                                self.run_processing_soft(false);
-                                            }
-                                        }
-                                    });
-                            } else if !self.buffer_scans.is_empty() {
-                                let cur_lbl = self
-                                    .buffer_scans
-                                    .get(self.buffer_idx)
-                                    .map(|s| format!("{} {} ({} pts)", s.label, s.direction_str(), s.temp_c.len()))
-                                    .unwrap_or_default();
-                                egui::ComboBox::from_label("Buffer scan")
-                                    .width(200.0)
-                                    .selected_text(cur_lbl)
-                                    .show_ui(ui, |ui| {
-                                        for i in 0..self.buffer_scans.len() {
-                                            let s = &self.buffer_scans[i];
-                                            let (lo, hi) = s.temp_bounds();
-                                            let txt = format!(
-                                                "{} {} [{:.0}–{:.0}°C, {} pts]",
-                                                s.label,
-                                                s.direction_str(),
-                                                lo,
-                                                hi,
-                                                s.temp_c.len()
-                                            );
-                                            if ui.selectable_value(&mut self.buffer_idx, i, txt).clicked() {
-                                                self.run_processing_soft(false);
-                                            }
-                                        }
-                                    });
-                            }
-
-                            ui.add_space(4.0);
-                            if ui
-                                .add_enabled(
-                                    !self.sample_scans.is_empty(),
-                                    egui::Button::new(egui::RichText::new("Subtract Buffer & Plot Cp").strong())
-                                        .min_size(egui::vec2(280.0, 26.0)),
-                                )
-                                .on_hover_text("Subtract selected buffer/rescan, convert to molar Cp, and open tab 2 to pick Pre/Post")
-                                .clicked()
-                            {
-                                self.run_processing_soft(true);
+                            if ui.button(tr(lang, "Open Buffer...", "Otwórz bufor...")).clicked() {
+                                if let Some(p) = Self::open_file_dialog(tr(
+                                    lang,
+                                    "Open Buffer Scan",
+                                    "Otwórz skan buforu",
+                                )) {
+                                    self.load_buffer_from_path(p);
+                                }
                             }
                         });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(tr(lang, "Project Explorer", "Eksplorator projektu"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Open the separate Project Explorer window (folders, independent analyses, and .dscproj archive)",
+                                    "Otwórz osobne okno Eksploratora projektu (katalogi, niezależne analizy i archiwum .dscproj)",
+                                ))
+                                .clicked()
+                            {
+                                self.show_project_explorer = true;
+                            }
+                            if ui
+                                .button(tr(lang, "Open .csc...", "Otwórz .csc..."))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Open a NanoAnalyze .csc project file in a dedicated Explorer window",
+                                    "Otwórz projekt NanoAnalyze .csc w osobnym oknie",
+                                ))
+                                .clicked()
+                            {
+                                self.open_csc_dialog();
+                            }
+                            if self.csc_project.is_some()
+                                && ui.small_button("CSC").clicked()
+                            {
+                                self.show_csc_explorer = true;
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.label(tr(lang, "CSV Temp:", "Temp CSV:"));
+                            egui::ComboBox::from_id_salt("csv_temp_unit")
+                                .width(50.0)
+                                .selected_text(self.sample_temp_unit.label())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.sample_temp_unit, TempUnit::Celsius, "°C");
+                                    ui.selectable_value(&mut self.sample_temp_unit, TempUnit::Kelvin, "K");
+                                });
+                            ui.label(tr(lang, "Unit:", "Jedn.:"));
+                            egui::ComboBox::from_id_salt("sig_unit")
+                                .width(105.0)
+                                .selected_text(self.sample_signal_unit.short())
+                                .show_ui(ui, |ui| {
+                                    for u in SignalUnit::ALL {
+                                        ui.selectable_value(&mut self.sample_signal_unit, u, u.label());
+                                    }
+                                });
+                        });
+
+                        if !self.sample_scans.is_empty() {
+                            let cur_lbl = self
+                                .current_sample()
+                                .map(|s| format!("{} {} ({} pkt)", s.label, dir_label(lang, s.is_heating), s.temp_c.len()))
+                                .unwrap_or_default();
+                            egui::ComboBox::from_label(tr(lang, "Sample scan", "Skan próbki"))
+                                .width(205.0)
+                                .selected_text(cur_lbl)
+                                .show_ui(ui, |ui| {
+                                    for i in 0..self.sample_scans.len() {
+                                        let s = &self.sample_scans[i];
+                                        let (lo, hi) = s.temp_bounds();
+                                        let txt = format!(
+                                            "{} {} [{:.0}–{:.0}°C, {} pkt]",
+                                            s.label,
+                                            dir_label(lang, s.is_heating),
+                                            lo,
+                                            hi,
+                                            s.temp_c.len()
+                                        );
+                                        if ui.selectable_value(&mut self.sample_idx, i, txt).clicked() {
+                                            self.apply_metadata_from_sample();
+                                            self.suggest_temp_ranges_from_sample();
+                                            self.processed = None;
+                                            self.fit_result = None;
+                                        }
+                                    }
+                                });
+                        }
+
+                        if ui
+                            .checkbox(
+                                &mut self.use_sample_scan_as_buffer,
+                                tr(
+                                    lang,
+                                    "Use another scan from sample as buffer / rescan",
+                                    "Użyj innego skanu próbki jako bufor / reskan",
+                                ),
+                            )
+                            .changed()
+                            && !self.sample_scans.is_empty()
+                        {
+                            self.run_processing_soft(false);
+                        }
+                        if self.use_sample_scan_as_buffer && self.sample_scans.len() > 1 {
+                            let cur_lbl = self
+                                .sample_scans
+                                .get(self.buffer_from_sample_idx)
+                                .map(|s| format!("{} {}", s.label, dir_label(lang, s.is_heating)))
+                                .unwrap_or_default();
+                            egui::ComboBox::from_label(tr(lang, "Rescan ref", "Ref. reskanu"))
+                                .width(195.0)
+                                .selected_text(cur_lbl)
+                                .show_ui(ui, |ui| {
+                                    for i in 0..self.sample_scans.len() {
+                                        if i == self.sample_idx {
+                                            continue;
+                                        }
+                                        let s = &self.sample_scans[i];
+                                        let txt = format!("{} {} ({} pkt)", s.label, dir_label(lang, s.is_heating), s.temp_c.len());
+                                        if ui.selectable_value(&mut self.buffer_from_sample_idx, i, txt).clicked() {
+                                            self.run_processing_soft(false);
+                                        }
+                                    }
+                                });
+                        } else if !self.buffer_scans.is_empty() {
+                            let cur_lbl = self
+                                .buffer_scans
+                                .get(self.buffer_idx)
+                                .map(|s| format!("{} {} ({} pkt)", s.label, dir_label(lang, s.is_heating), s.temp_c.len()))
+                                .unwrap_or_default();
+                            egui::ComboBox::from_label(tr(lang, "Buffer scan", "Skan buforu"))
+                                .width(195.0)
+                                .selected_text(cur_lbl)
+                                .show_ui(ui, |ui| {
+                                    for i in 0..self.buffer_scans.len() {
+                                        let s = &self.buffer_scans[i];
+                                        let (lo, hi) = s.temp_bounds();
+                                        let txt = format!(
+                                            "{} {} [{:.0}–{:.0}°C, {} pkt]",
+                                            s.label,
+                                            dir_label(lang, s.is_heating),
+                                            lo,
+                                            hi,
+                                            s.temp_c.len()
+                                        );
+                                        if ui.selectable_value(&mut self.buffer_idx, i, txt).clicked() {
+                                            self.run_processing_soft(false);
+                                        }
+                                    }
+                                });
+                        }
+
+                        ui.add_space(4.0);
+                        if ui
+                            .add_enabled(
+                                !self.sample_scans.is_empty(),
+                                egui::Button::new(
+                                    egui::RichText::new(tr(
+                                        lang,
+                                        "Subtract Buffer & Plot Cp",
+                                        "Odejmij bufor i wykreśl Cp",
+                                    ))
+                                    .strong(),
+                                )
+                                .min_size(egui::vec2(280.0, 26.0)),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Subtract selected buffer/rescan, convert to molar Cp, and open tab 2 to pick Pre/Post",
+                                "Odejmij wybrany bufor/reskan, przelicz na molowe Cp i przejdź do karty 2 (zakresy Pre/Post)",
+                            ))
+                            .clicked()
+                        {
+                            self.run_processing_soft(true);
+                        }
+                    });
 
                     ui.separator();
 
                     // 2. Experimental Parameters
-                    egui::CollapsingHeader::new(egui::RichText::new("2. Experimental Parameters").strong())
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            egui::Grid::new("exp_params_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                                ui.label("MW [kDa]:");
-                                if ui
-                                    .add(egui::TextEdit::singleline(&mut self.mw_kda_str).desired_width(80.0))
-                                    .changed()
-                                    && self.metadata_missing_mw
-                                {
-                                    self.metadata_missing_mw = false;
-                                    self.rebuild_metadata_warning();
-                                }
-                                ui.end_row();
-                                ui.label("Cell vol. [mL]:");
-                                ui.add(egui::TextEdit::singleline(&mut self.vol_ml_str).desired_width(80.0));
-                                ui.end_row();
-                                ui.label("Conc. [mg/mL]:");
-                                if ui
-                                    .add(egui::TextEdit::singleline(&mut self.conc_mg_ml_str).desired_width(80.0))
-                                    .changed()
-                                    && (self.metadata_missing_conc || self.conc_hint_mg_ml.is_some())
-                                {
-                                    self.metadata_missing_conc = false;
-                                    self.conc_hint_mg_ml = None;
-                                    self.rebuild_metadata_warning();
-                                }
-                                ui.end_row();
-                                ui.label("Rate [°C/min]:");
-                                ui.add(egui::TextEdit::singleline(&mut self.rate_c_min_str).desired_width(80.0));
-                                ui.end_row();
-                                ui.label("AA residues (N):");
-                                ui.add(egui::TextEdit::singleline(&mut self.num_residues_str).desired_width(80.0));
-                                ui.end_row();
-                                ui.label("Water q (ZB):");
-                                ui.add(egui::TextEdit::singleline(&mut self.q_water_str).desired_width(80.0));
-                                ui.end_row();
-                            });
-                            if let Some(ref warn) = self.metadata_warning {
-                                let color = if self.dark_mode {
-                                    egui::Color32::from_rgb(240, 185, 70)
-                                } else {
-                                    egui::Color32::from_rgb(165, 95, 0)
-                                };
-                                ui.add_space(3.0);
-                                ui.label(egui::RichText::new(warn).small().color(color));
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(tr(
+                            lang,
+                            "2. Experimental Parameters",
+                            "2. Parametry eksperymentalne",
+                        ))
+                        .strong(),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::Grid::new("exp_params_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                            ui.label("MW [kDa]:");
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut self.mw_kda_str).desired_width(80.0))
+                                .changed()
+                                && self.metadata_missing_mw
+                            {
+                                self.metadata_missing_mw = false;
+                                self.rebuild_metadata_warning();
                             }
-                            if let Some(hint) = self.conc_hint_mg_ml {
-                                let lbl = format!(
-                                    "Use {} mg/mL from name",
-                                    Self::format_compact_f64(hint)
-                                );
-                                if ui.small_button(lbl).clicked() {
-                                    self.conc_mg_ml_str = Self::format_compact_f64(hint);
-                                    self.metadata_missing_conc = false;
-                                    self.conc_hint_mg_ml = None;
-                                    self.rebuild_metadata_warning();
-                                    if self.processed.is_some() {
-                                        self.run_processing_soft(false);
-                                    }
-                                }
+                            ui.end_row();
+                            ui.label(tr(lang, "Cell vol. [mL]:", "Obj. celki [mL]:"));
+                            ui.add(egui::TextEdit::singleline(&mut self.vol_ml_str).desired_width(80.0));
+                            ui.end_row();
+                            ui.label(tr(lang, "Conc. [mg/mL]:", "Stęż. [mg/mL]:"));
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut self.conc_mg_ml_str).desired_width(80.0))
+                                .changed()
+                                && (self.metadata_missing_conc || self.conc_hint_mg_ml.is_some())
+                            {
+                                self.metadata_missing_conc = false;
+                                self.conc_hint_mg_ml = None;
+                                self.rebuild_metadata_warning();
                             }
-                            if ui.small_button("Reload metadata from file").clicked() {
-                                self.apply_metadata_from_sample();
-                            }
+                            ui.end_row();
+                            ui.label(tr(lang, "Rate [°C/min]:", "Szybkość [°C/min]:"));
+                            ui.add(egui::TextEdit::singleline(&mut self.rate_c_min_str).desired_width(80.0));
+                            ui.end_row();
+                            ui.label(tr(lang, "AA residues (N):", "Reszty AA (N):"));
+                            ui.add(egui::TextEdit::singleline(&mut self.num_residues_str).desired_width(80.0));
+                            ui.end_row();
+                            ui.label(tr(lang, "Water q (ZB):", "Parametr q wody (ZB):"));
+                            ui.add(egui::TextEdit::singleline(&mut self.q_water_str).desired_width(80.0));
+                            ui.end_row();
                         });
+                        if let Some(ref warn) = self.metadata_warning {
+                            let color = if self.dark_mode {
+                                egui::Color32::from_rgb(240, 185, 70)
+                            } else {
+                                egui::Color32::from_rgb(165, 95, 0)
+                            };
+                            ui.add_space(3.0);
+                            ui.label(egui::RichText::new(warn).small().color(color));
+                        }
+                        if let Some(hint) = self.conc_hint_mg_ml {
+                            let lbl = match lang {
+                                Lang::En => format!("Use {} mg/mL from name", Self::format_compact_f64(hint)),
+                                Lang::Pl => format!("Użyj {} mg/mL z nazwy", Self::format_compact_f64(hint)),
+                            };
+                            if ui.small_button(lbl).clicked() {
+                                self.conc_mg_ml_str = Self::format_compact_f64(hint);
+                                self.metadata_missing_conc = false;
+                                self.conc_hint_mg_ml = None;
+                                self.rebuild_metadata_warning();
+                                if self.processed.is_some() {
+                                    self.run_processing_soft(false);
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button(tr(
+                                lang,
+                                "Reload metadata from file",
+                                "Przeładuj metadane z pliku",
+                            ))
+                            .clicked()
+                        {
+                            self.apply_metadata_from_sample();
+                        }
+                    });
 
                     ui.separator();
 
                     // 3. Analysis Range & Baseline
-                    egui::CollapsingHeader::new(egui::RichText::new("3. Analysis Range & Baseline").strong())
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Step A — Analysis range (trim scan ends):").small().weak());
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(tr(
+                            lang,
+                            "3. Analysis Range & Baseline",
+                            "3. Zakres analizy i linia bazowa",
+                        ))
+                        .strong(),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "Step A — Analysis range (trim scan ends):",
+                                "Krok A — Zakres analizy (przytnij końce skanu):",
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.t_min_str).desired_width(50.0));
+                            ui.label("–");
+                            ui.add(egui::TextEdit::singleline(&mut self.t_max_str).desired_width(50.0));
+                            ui.label("°C");
+                            let active = self.pick_mode == PickMode::AnalysisRange;
+                            if pick_button(ui, active, tr(lang, "Pick Range", "Wskaż zakres")).clicked() {
+                                if active {
+                                    self.pick_mode = PickMode::None;
+                                    self.pick_first_t = None;
+                                } else {
+                                    self.pick_mode = PickMode::AnalysisRange;
+                                    self.pick_first_t = None;
+                                    if self.processed.is_none() && !self.sample_scans.is_empty() {
+                                        self.run_processing_soft(false);
+                                    }
+                                    if !matches!(self.active_tab, ViewTab::Raw | ViewTab::Baseline) {
+                                        self.active_tab = ViewTab::Raw;
+                                    }
+                                    self.status_msg = tr(
+                                        lang,
+                                        "Pick ANALYSIS RANGE: click 2 points (LMB) on Raw or Cp plot (Esc cancels).",
+                                        "Wskaż ZAKRES ANALIZY: kliknij 2 punkty (LPM) na wykresie surowym lub Cp (Esc anuluje).",
+                                    )
+                                    .into();
+                                }
+                            }
+                            if ui
+                                .small_button(tr(lang, "Full", "Pełny"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Reset analysis range to full overlapping scan",
+                                    "Przywróć pełny wspólny zakres temperatur",
+                                ))
+                                .clicked()
+                            {
+                                self.set_full_analysis_range();
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "Step B — Baseline:",
+                                "Krok B — Linia bazowa:",
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        let prev_bl = self.baseline_method;
+                        egui::ComboBox::from_label(tr(lang, "Method", "Metoda"))
+                            .width(195.0)
+                            .selected_text(self.baseline_method.label_i18n(lang))
+                            .show_ui(ui, |ui| {
+                                for m in BaselineMethod::ALL {
+                                    ui.selectable_value(&mut self.baseline_method, m, m.label_i18n(lang));
+                                }
+                            });
+                        if self.baseline_method != prev_bl && !self.sample_scans.is_empty() {
+                            self.run_processing_soft(false);
+                        }
+
+                        if self.baseline_method != BaselineMethod::MinimumShift {
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.t_min_str).desired_width(50.0));
-                                ui.label("–");
-                                ui.add(egui::TextEdit::singleline(&mut self.t_max_str).desired_width(50.0));
-                                ui.label("°C");
-                                let active = self.pick_mode == PickMode::AnalysisRange;
-                                if pick_button(ui, active, "Pick Range").clicked() {
+                                ui.label(egui::RichText::new("Pre: ").color(egui::Color32::from_rgb(80, 200, 120)));
+                                ui.add(egui::TextEdit::singleline(&mut self.pre_t1_str).desired_width(48.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.pre_t2_str).desired_width(48.0));
+                                let active = self.pick_mode == PickMode::Pre;
+                                if pick_button(ui, active, tr(lang, "Pick Pre", "Wskaż Pre")).clicked() {
                                     if active {
                                         self.pick_mode = PickMode::None;
                                         self.pick_first_t = None;
                                     } else {
-                                        self.pick_mode = PickMode::AnalysisRange;
-                                        self.pick_first_t = None;
                                         if self.processed.is_none() && !self.sample_scans.is_empty() {
                                             self.run_processing_soft(false);
                                         }
-                                        if !matches!(self.active_tab, ViewTab::Raw | ViewTab::Baseline) {
-                                            self.active_tab = ViewTab::Raw;
-                                        }
-                                        self.status_msg = "Pick ANALYSIS RANGE: click 2 points (LMB) on Raw or Cp plot (Esc cancels).".into();
+                                        self.pick_mode = PickMode::Pre;
+                                        self.pick_first_t = None;
+                                        self.active_tab = ViewTab::Baseline;
+                                        self.status_msg = tr(
+                                            lang,
+                                            "Pick PRE: click 2 points (LMB) on tab 2 Cp plot (Esc cancels).",
+                                            "Wskaż PRE: kliknij 2 punkty (LPM) na karcie 2 Cp (Esc anuluje).",
+                                        )
+                                        .into();
                                     }
-                                }
-                                if ui.small_button("Full").on_hover_text("Reset analysis range to full overlapping scan").clicked() {
-                                    self.set_full_analysis_range();
                                 }
                             });
-
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new("Step B — Baseline:").small().weak());
-                            let prev_bl = self.baseline_method;
-                            egui::ComboBox::from_label("Method")
-                                .width(195.0)
-                                .selected_text(self.baseline_method.label())
-                                .show_ui(ui, |ui| {
-                                    for m in BaselineMethod::ALL {
-                                        ui.selectable_value(&mut self.baseline_method, m, m.label());
-                                    }
-                                });
-                            if self.baseline_method != prev_bl && !self.sample_scans.is_empty() {
-                                self.run_processing_soft(false);
-                            }
-
-                            if self.baseline_method != BaselineMethod::MinimumShift {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("Pre: ").color(egui::Color32::from_rgb(80, 200, 120)));
-                                    ui.add(egui::TextEdit::singleline(&mut self.pre_t1_str).desired_width(48.0));
-                                    ui.add(egui::TextEdit::singleline(&mut self.pre_t2_str).desired_width(48.0));
-                                    let active = self.pick_mode == PickMode::Pre;
-                                    if pick_button(ui, active, "Pick Pre").clicked() {
-                                        if active {
-                                            self.pick_mode = PickMode::None;
-                                            self.pick_first_t = None;
-                                        } else {
-                                            if self.processed.is_none() && !self.sample_scans.is_empty() {
-                                                self.run_processing_soft(false);
-                                            }
-                                            self.pick_mode = PickMode::Pre;
-                                            self.pick_first_t = None;
-                                            self.active_tab = ViewTab::Baseline;
-                                            self.status_msg = "Pick PRE: click 2 points (LMB) on tab 2 Cp plot (Esc cancels).".into();
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Post:").color(egui::Color32::from_rgb(230, 120, 120)));
+                                ui.add(egui::TextEdit::singleline(&mut self.post_t1_str).desired_width(48.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.post_t2_str).desired_width(48.0));
+                                let active = self.pick_mode == PickMode::Post;
+                                if pick_button(ui, active, tr(lang, "Pick Post", "Wskaż Post")).clicked() {
+                                    if active {
+                                        self.pick_mode = PickMode::None;
+                                        self.pick_first_t = None;
+                                    } else {
+                                        if self.processed.is_none() && !self.sample_scans.is_empty() {
+                                            self.run_processing_soft(false);
                                         }
+                                        self.pick_mode = PickMode::Post;
+                                        self.pick_first_t = None;
+                                        self.active_tab = ViewTab::Baseline;
+                                        self.status_msg = tr(
+                                            lang,
+                                            "Pick POST: click 2 points (LMB) on tab 2 Cp plot (Esc cancels).",
+                                            "Wskaż POST: kliknij 2 punkty (LPM) na karcie 2 Cp (Esc anuluje).",
+                                        )
+                                        .into();
                                     }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("Post:").color(egui::Color32::from_rgb(230, 120, 120)));
-                                    ui.add(egui::TextEdit::singleline(&mut self.post_t1_str).desired_width(48.0));
-                                    ui.add(egui::TextEdit::singleline(&mut self.post_t2_str).desired_width(48.0));
-                                    let active = self.pick_mode == PickMode::Post;
-                                    if pick_button(ui, active, "Pick Post").clicked() {
-                                        if active {
-                                            self.pick_mode = PickMode::None;
-                                            self.pick_first_t = None;
-                                        } else {
-                                            if self.processed.is_none() && !self.sample_scans.is_empty() {
-                                                self.run_processing_soft(false);
-                                            }
-                                            self.pick_mode = PickMode::Post;
-                                            self.pick_first_t = None;
-                                            self.active_tab = ViewTab::Baseline;
-                                            self.status_msg = "Pick POST: click 2 points (LMB) on tab 2 Cp plot (Esc cancels).".into();
-                                        }
-                                    }
-                                });
-                                if self.baseline_method == BaselineMethod::SigmoidalProgress {
-                                    ui.horizontal(|ui| {
-                                        ui.label("SG smooth window:");
-                                        ui.add(egui::TextEdit::singleline(&mut self.sg_window_str).desired_width(48.0));
-                                    });
                                 }
+                            });
+                            if self.baseline_method == BaselineMethod::SigmoidalProgress {
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(lang, "SG smooth window:", "Okno wygł. SG:"));
+                                    ui.add(egui::TextEdit::singleline(&mut self.sg_window_str).desired_width(48.0));
+                                });
                             }
-                            if ui
-                                .add_sized([280.0, 26.0], egui::Button::new(egui::RichText::new("Update Baseline").strong()))
-                                .clicked()
-                            {
-                                self.run_processing(true);
-                            }
-                        });
+                        }
+                        if ui
+                            .add_sized(
+                                [280.0, 26.0],
+                                egui::Button::new(
+                                    egui::RichText::new(tr(
+                                        lang,
+                                        "Update Baseline",
+                                        "Odśwież linię bazową",
+                                    ))
+                                    .strong(),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.run_processing(true);
+                        }
+                    });
 
                     ui.separator();
 
                     // 4. Model Fitting
-                    egui::CollapsingHeader::new(egui::RichText::new("4. Model Fitting").strong())
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            let prev_kind = self.model_kind;
-                            egui::ComboBox::from_label("Model")
-                                .width(210.0)
-                                .selected_text(self.model_kind.label())
-                                .show_ui(ui, |ui| {
-                                    for k in ModelKind::ALL {
-                                        ui.selectable_value(&mut self.model_kind, k, k.label());
-                                    }
-                                });
-                            if self.model_kind != prev_kind {
-                                self.reset_model_fields_defaults();
-                            }
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.fast_fit, "Fast fit (≤1000 pts)");
-                                ui.checkbox(&mut self.show_p0_preview, "Live p0 preview")
-                                    .on_hover_text("Draw the initial guess (p0) and multi-peak components live on tab 3 while dragging parameters");
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.excl_enabled, "Exclude from fit:")
-                                    .on_hover_text("Optional: ignore a corrupted/clipped region (e.g. high-T instrument drop or bubble spike) during model fitting without altering the baseline.");
-                                ui.add(egui::TextEdit::singleline(&mut self.excl_t1_str).desired_width(44.0));
-                                ui.add(egui::TextEdit::singleline(&mut self.excl_t2_str).desired_width(44.0));
-                                let active = self.pick_mode == PickMode::Exclude;
-                                if pick_button(ui, active, "Pick Excl.")
-                                    .on_hover_text("Click 2 points on tab 3 Peak plot to exclude an artifact range from fitting")
-                                    .clicked()
-                                {
-                                    if active {
-                                        self.pick_mode = PickMode::None;
-                                        self.pick_first_t = None;
-                                    } else {
-                                        if self.processed.is_none() && !self.sample_scans.is_empty() {
-                                            self.run_processing_soft(false);
-                                        }
-                                        self.pick_mode = PickMode::Exclude;
-                                        self.pick_first_t = None;
-                                        self.active_tab = ViewTab::Fit;
-                                        self.status_msg = "Pick EXCLUDE: click 2 points (LMB) on tab 3 Peak plot to ignore in fit (Esc cancels).".into();
-                                    }
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(tr(lang, "4. Model Fitting", "4. Dopasowanie modelu"))
+                            .strong(),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let prev_kind = self.model_kind;
+                        egui::ComboBox::from_label("Model")
+                            .width(215.0)
+                            .selected_text(self.model_kind.label_i18n(lang))
+                            .show_ui(ui, |ui| {
+                                for k in ModelKind::ALL {
+                                    ui.selectable_value(&mut self.model_kind, k, k.label_i18n(lang));
                                 }
                             });
+                        if self.model_kind != prev_kind {
+                            self.reset_model_fields_defaults();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.fast_fit,
+                                tr(lang, "Fast fit (≤1000 pts)", "Szybki fit (≤1000 pkt)"),
+                            );
+                            ui.checkbox(
+                                &mut self.show_p0_preview,
+                                tr(lang, "Live p0 preview", "Podgląd p0 na żywo"),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Draw the initial guess (p0) and multi-peak components live on tab 3 while dragging parameters",
+                                "Rysuj krzywą startową (p0) i składowe na żywo na karcie 3 podczas przeciągania parametrów",
+                            ));
+                        });
 
-                            let pnames = self.model_kind.param_names();
-                            if self.p0_strs.len() != pnames.len() {
-                                self.reset_model_fields_defaults();
-                            }
-                            let mut any_p0_changed = false;
-                            egui::Grid::new("model_p0_grid").num_columns(4).spacing([4.0, 2.0]).show(ui, |ui| {
-                                ui.label(egui::RichText::new("Param").small().strong());
-                                ui.label(egui::RichText::new("p0 (drag)").small().strong());
-                                ui.label(egui::RichText::new("min").small().strong());
-                                ui.label(egui::RichText::new("max").small().strong());
-                                ui.end_row();
-                                for (i, nm) in pnames.iter().enumerate() {
-                                    let short = nm.split(' ').next().unwrap_or(nm);
-                                    ui.label(egui::RichText::new(short).small());
-                                    let lo_val = parse_f64_pl(&self.lo_strs[i]).unwrap_or(f64::NEG_INFINITY);
-                                    let hi_val = parse_f64_pl(&self.hi_strs[i]).unwrap_or(f64::INFINITY).max(lo_val);
-                                    let mut cur_val = parse_f64_pl(&self.p0_strs[i]).unwrap_or(0.0);
-                                    let drag_resp = ui
-                                        .add(
-                                            egui::DragValue::new(&mut cur_val)
-                                                .speed(param_drag_speed(nm))
-                                                .range(lo_val..=hi_val)
-                                                .max_decimals(3),
-                                        )
-                                        .on_hover_text("Drag left/right to tune live (Shift = fine), or click to type");
-                                    if drag_resp.changed() {
-                                        self.p0_strs[i] = format!("{cur_val:.4}");
-                                        any_p0_changed = true;
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.excl_enabled,
+                                tr(lang, "Exclude from fit:", "Wyklucz z fitu:"),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Optional: ignore a corrupted/clipped region (e.g. high-T instrument drop or bubble spike) during model fitting without altering the baseline.",
+                                "Opcjonalnie: pomiń zniekształcony zakres (np. ścięcie piku lub pęcherzyk) przy dopasowaniu modelu bez zmiany linii bazowej.",
+                            ));
+                            ui.add(egui::TextEdit::singleline(&mut self.excl_t1_str).desired_width(44.0));
+                            ui.add(egui::TextEdit::singleline(&mut self.excl_t2_str).desired_width(44.0));
+                            let active = self.pick_mode == PickMode::Exclude;
+                            if pick_button(ui, active, tr(lang, "Pick Excl.", "Wskaż wykl."))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Click 2 points on tab 3 Peak plot to exclude an artifact range from fitting",
+                                    "Kliknij 2 punkty na karcie 3, aby wykluczyć zakres z dopasowania",
+                                ))
+                                .clicked()
+                            {
+                                if active {
+                                    self.pick_mode = PickMode::None;
+                                    self.pick_first_t = None;
+                                } else {
+                                    if self.processed.is_none() && !self.sample_scans.is_empty() {
+                                        self.run_processing_soft(false);
                                     }
-                                    ui.add(egui::TextEdit::singleline(&mut self.lo_strs[i]).desired_width(54.0));
-                                    ui.add(egui::TextEdit::singleline(&mut self.hi_strs[i]).desired_width(54.0));
-                                    ui.end_row();
-                                }
-                            });
-                            if any_p0_changed && self.processed.is_some() {
-                                self.show_p0_preview = true;
-                                self.active_tab = ViewTab::Fit;
-                            }
-
-                            ui.horizontal(|ui| {
-                                if ui.button("Auto Guess").clicked() {
-                                    self.reset_model_fields_defaults();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.fit_result.is_some(),
-                                        egui::Button::new("Fit -> p0"),
+                                    self.pick_mode = PickMode::Exclude;
+                                    self.pick_first_t = None;
+                                    self.active_tab = ViewTab::Fit;
+                                    self.status_msg = tr(
+                                        lang,
+                                        "Pick EXCLUDE: click 2 points (LMB) on tab 3 Peak plot to ignore in fit (Esc cancels).",
+                                        "Wskaż WYKLUCZENIE: kliknij 2 punkty (LPM) na karcie 3 (Esc anuluje).",
                                     )
-                                    .on_hover_text("Copy the latest fitted parameters into p0 for fine manual tuning")
-                                    .clicked()
-                                {
-                                    if let Some(ref fr) = self.fit_result {
-                                        self.p0_strs = fr.params.iter().map(|v| format!("{v:.4}")).collect();
-                                        self.show_p0_preview = true;
-                                    }
+                                    .into();
                                 }
-                                if ui
-                                    .add_sized([100.0, 26.0], egui::Button::new(egui::RichText::new("Fit Model!").strong()))
-                                    .clicked()
-                                {
-                                    self.run_fit();
-                                }
-                            });
-                            if ui.button("Add Current Result to Table").clicked() {
-                                self.add_current_to_table();
                             }
                         });
+
+                        let pnames = self.model_kind.param_names();
+                        if self.p0_strs.len() != pnames.len() {
+                            self.reset_model_fields_defaults();
+                        }
+                        let mut any_p0_changed = false;
+                        egui::Grid::new("model_p0_grid").num_columns(4).spacing([4.0, 2.0]).show(ui, |ui| {
+                            ui.label(egui::RichText::new("Param").small().strong());
+                            ui.label(
+                                egui::RichText::new(tr(lang, "p0 (drag)", "p0 (przec.)"))
+                                    .small()
+                                    .strong(),
+                            );
+                            ui.label(egui::RichText::new("min").small().strong());
+                            ui.label(egui::RichText::new("max").small().strong());
+                            ui.end_row();
+                            for (i, nm) in pnames.iter().enumerate() {
+                                let short = nm.split(' ').next().unwrap_or(nm);
+                                ui.label(egui::RichText::new(short).small());
+                                let lo_val = parse_f64_pl(&self.lo_strs[i]).unwrap_or(f64::NEG_INFINITY);
+                                let hi_val = parse_f64_pl(&self.hi_strs[i]).unwrap_or(f64::INFINITY).max(lo_val);
+                                let mut cur_val = parse_f64_pl(&self.p0_strs[i]).unwrap_or(0.0);
+                                let drag_resp = ui
+                                    .add(
+                                        egui::DragValue::new(&mut cur_val)
+                                            .speed(param_drag_speed(nm))
+                                            .range(lo_val..=hi_val)
+                                            .max_decimals(3),
+                                    )
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "Drag left/right to tune live (Shift = fine), or click to type",
+                                        "Przeciągnij lewo/prawo na żywo (Shift = dokładnie) lub kliknij, aby wpisać",
+                                    ));
+                                if drag_resp.changed() {
+                                    self.p0_strs[i] = format!("{cur_val:.4}");
+                                    any_p0_changed = true;
+                                }
+                                ui.add(egui::TextEdit::singleline(&mut self.lo_strs[i]).desired_width(54.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.hi_strs[i]).desired_width(54.0));
+                                ui.end_row();
+                            }
+                        });
+                        if any_p0_changed && self.processed.is_some() {
+                            self.show_p0_preview = true;
+                            self.active_tab = ViewTab::Fit;
+                        }
+
+                        ui.horizontal(|ui| {
+                            if ui.button(tr(lang, "Auto Guess", "Auto-zgad.")).clicked() {
+                                self.reset_model_fields_defaults();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.fit_result.is_some(),
+                                    egui::Button::new("Fit -> p0"),
+                                )
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Copy the latest fitted parameters into p0 for fine manual tuning",
+                                    "Skopiuj dopasowane parametry do p0 w celu ręcznej korekty",
+                                ))
+                                .clicked()
+                            {
+                                if let Some(ref fr) = self.fit_result {
+                                    self.p0_strs = fr.params.iter().map(|v| format!("{v:.4}")).collect();
+                                    self.show_p0_preview = true;
+                                }
+                            }
+                            if ui
+                                .add_sized(
+                                    [105.0, 26.0],
+                                    egui::Button::new(
+                                        egui::RichText::new(tr(lang, "Fit Model!", "Dopasuj!"))
+                                            .strong(),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.run_fit();
+                            }
+                        });
+                        if ui
+                            .button(tr(
+                                lang,
+                                "Add Current Result to Table",
+                                "Dodaj wynik do tabeli",
+                            ))
+                            .clicked()
+                        {
+                            self.add_current_to_table();
+                        }
+                    });
 
                     ui.separator();
 
                     // 5. Export & Session
-                    egui::CollapsingHeader::new(egui::RichText::new("5. Export & Session").strong())
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("Save Report (CSV)").clicked() {
-                                    self.export_report();
-                                }
-                                if ui.button("Export Table").clicked() {
-                                    self.export_table_csv();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.button("Save Session").clicked() {
-                                    self.save_session_dialog();
-                                }
-                                if ui.button("Load Session").clicked() {
-                                    self.load_session_dialog();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button("Save as Analysis")
-                                    .on_hover_text("Save current sample, buffer, parameters, baseline, fit, and curves as a new independent analysis in Project Explorer")
-                                    .clicked()
-                                {
-                                    let id = self.capture_current_analysis(None, None);
-                                    self.status_msg = format!(
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(tr(lang, "5. Export & Session", "5. Eksport i sesja"))
+                            .strong(),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button(tr(lang, "Save Report (CSV)", "Raport (CSV)")).clicked() {
+                                self.export_report();
+                            }
+                            if ui.button(tr(lang, "Export Table", "Eksportuj tabelę")).clicked() {
+                                self.export_table_csv();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button(tr(lang, "Save Session", "Zapisz sesję")).clicked() {
+                                self.save_session_dialog();
+                            }
+                            if ui.button(tr(lang, "Load Session", "Wczytaj sesję")).clicked() {
+                                self.load_session_dialog();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(tr(lang, "Save as Analysis", "Zapisz jako analizę"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Save current sample, buffer, parameters, baseline, fit, and curves as a new independent analysis in Project Explorer",
+                                    "Zapisz bieżącą próbkę, bufor, parametry, linię bazową, fit i krzywe jako niezależną analizę w Eksploratorze projektu",
+                                ))
+                                .clicked()
+                            {
+                                let id = self.capture_current_analysis(None, None);
+                                self.status_msg = match lang {
+                                    Lang::En => format!(
                                         "Saved workspace as Analysis #{id} ({} total in project).",
                                         self.project_analyses.len()
-                                    );
-                                }
-                                if let Some(aid) = self.active_analysis_id {
-                                    if ui
-                                        .button("Update")
-                                        .on_hover_text("Update the active project analysis with current workspace settings & results")
-                                        .clicked()
-                                    {
-                                        self.capture_current_analysis(Some(aid), None);
-                                        self.status_msg = format!("Updated Analysis #{aid}.");
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
+                                    ),
+                                    Lang::Pl => format!(
+                                        "Zapisano jako analizę #{id} (łącznie {} w projekcie).",
+                                        self.project_analyses.len()
+                                    ),
+                                };
+                            }
+                            if let Some(aid) = self.active_analysis_id {
                                 if ui
-                                    .button("Save Project (.dscproj)")
-                                    .on_hover_text("Save self-contained gzipped project with scan folders, independent analyses, results table, and all overlay tabs")
+                                    .button(tr(lang, "Update", "Aktualizuj"))
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "Update the active project analysis with current workspace settings & results",
+                                        "Zaktualizuj aktywną analizę projektu bieżącymi ustawieniami i wynikami",
+                                    ))
                                     .clicked()
                                 {
-                                    self.save_dsc_project_dialog();
+                                    self.capture_current_analysis(Some(aid), None);
+                                    self.status_msg = match lang {
+                                        Lang::En => format!("Updated Analysis #{aid}."),
+                                        Lang::Pl => format!("Zaktualizowano analizę #{aid}."),
+                                    };
                                 }
-                                if ui
-                                    .button("Open Project")
-                                    .on_hover_text("Open a self-contained .dscproj project archive")
-                                    .clicked()
-                                {
-                                    self.load_dsc_project_dialog();
-                                }
-                            });
+                            }
                         });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(tr(lang, "Save Project (.dscproj)", "Zapisz projekt (.dscproj)"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Save self-contained gzipped project with scan folders, independent analyses, results table, and all overlay tabs",
+                                    "Zapisz samodzielne archiwum projektu (.dscproj) ze skanami, analizami, tabelą wyników i wszystkimi kartami nakładki",
+                                ))
+                                .clicked()
+                            {
+                                self.save_dsc_project_dialog();
+                            }
+                            if ui
+                                .button(tr(lang, "Open Project", "Otwórz projekt"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Open a self-contained .dscproj project archive",
+                                    "Otwórz archiwum projektu .dscproj",
+                                ))
+                                .clicked()
+                            {
+                                self.load_dsc_project_dialog();
+                            }
+                        });
+                    });
                 });
             });
 
         // Right main panel with tabs + thermodynamic summary bar
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.active_tab, ViewTab::Raw, "1. Raw / Buffer");
-                ui.selectable_value(&mut self.active_tab, ViewTab::Baseline, "2. Cp & Baseline");
-                ui.selectable_value(&mut self.active_tab, ViewTab::Fit, "3. Peak & Fit");
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ViewTab::Raw,
+                    tr(lang, "1. Raw / Buffer", "1. Surowe / Bufor"),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ViewTab::Baseline,
+                    tr(lang, "2. Cp & Baseline", "2. Cp i linia baz."),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ViewTab::Fit,
+                    tr(lang, "3. Peak & Fit", "3. Pik i fit"),
+                );
                 ui.selectable_value(&mut self.active_tab, ViewTab::Gibbs, "4. ΔG(T)");
                 ui.selectable_value(
                     &mut self.active_tab,
                     ViewTab::Table,
-                    format!("5. Results ({})", self.results_table.len()),
+                    format!(
+                        "{} ({})",
+                        tr(lang, "5. Results", "5. Wyniki"),
+                        self.results_table.len()
+                    ),
                 );
                 let overlay_total = self.total_overlay_curves();
                 ui.selectable_value(
                     &mut self.active_tab,
                     ViewTab::Overlay,
-                    format!("6. Overlay ({overlay_total})"),
+                    format!(
+                        "{} ({overlay_total})",
+                        tr(lang, "6. Overlay", "6. Nakładka")
+                    ),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Reset Zoom").clicked() {
+                    if ui
+                        .small_button(tr(lang, "Reset Zoom", "Reset zoomu"))
+                        .clicked()
+                    {
                         self.reset_plots = true;
                     }
                     ui.label(
-                        egui::RichText::new("LMB: Box Zoom · RMB: Pan · Dbl-Click: Reset")
-                            .small()
-                            .weak(),
+                        egui::RichText::new(tr(
+                            lang,
+                            "LMB: Box Zoom · RMB: Pan · Dbl-Click: Reset",
+                            "LPM: Zoom · PPM: Przesuwanie · 2×Klik: Reset",
+                        ))
+                        .small()
+                        .weak(),
                     );
                 });
             });
@@ -2294,24 +2539,25 @@ impl eframe::App for DscApp {
             if self.pick_mode != PickMode::None {
                 let step = if self.pick_first_t.is_some() { "2/2" } else { "1/2" };
                 let label = match self.pick_mode {
-                    PickMode::AnalysisRange => "ANALYSIS RANGE",
-                    PickMode::Pre => "PRE BASELINE",
-                    PickMode::Post => "POST BASELINE",
-                    PickMode::Exclude => "FIT EXCLUSION RANGE",
+                    PickMode::AnalysisRange => tr(lang, "ANALYSIS RANGE", "ZAKRES ANALIZY"),
+                    PickMode::Pre => tr(lang, "PRE BASELINE", "LINIA BAZOWA PRE"),
+                    PickMode::Post => tr(lang, "POST BASELINE", "LINIA BAZOWA POST"),
+                    PickMode::Exclude => tr(lang, "FIT EXCLUSION RANGE", "WYKLUCZENIE Z FITU"),
                     PickMode::None => "",
                 };
                 ui.horizontal(|ui| {
+                    let msg = match lang {
+                        Lang::En => format!("▶ Picking {label} (click {step} with LMB on plot — Esc to cancel)"),
+                        Lang::Pl => format!("▶ Zaznaczanie: {label} (klik {step} LPM na wykresie — Esc anuluje)"),
+                    };
                     ui.colored_label(
                         egui::Color32::from_rgb(255, 210, 70),
-                        egui::RichText::new(format!(
-                            "▶ Picking {label} (click {step} with LMB on plot — Esc to cancel)"
-                        ))
-                        .strong(),
+                        egui::RichText::new(msg).strong(),
                     );
-                    if ui.small_button("Cancel").clicked() {
+                    if ui.small_button(tr(lang, "Cancel", "Anuluj")).clicked() {
                         self.pick_mode = PickMode::None;
                         self.pick_first_t = None;
-                        self.status_msg = "Selection cancelled.".into();
+                        self.status_msg = tr(lang, "Selection cancelled.", "Anulowano zaznaczanie.").into();
                     }
                 });
                 ui.separator();
@@ -2323,27 +2569,31 @@ impl eframe::App for DscApp {
                 ViewTab::Raw => {
                     let picking_range = self.pick_mode == PickMode::AnalysisRange;
                     let p = make_dsc_plot("raw_plot", self.reset_plots, !picking_range)
-                        .legend(Legend::default())
-                        .x_axis_label("Temperature (°C)")
-                        .y_axis_label(format!("Signal ({})", self.sample_signal_unit.short()));
+                        .legend(Legend::default().position(Corner::LeftTop))
+                        .x_axis_label(tr(lang, "Temperature (°C)", "Temperatura (°C)"))
+                        .y_axis_label(format!(
+                            "{} ({})",
+                            tr(lang, "Signal", "Sygnał"),
+                            self.sample_signal_unit.short()
+                        ));
                     p.show(ui, |plot_ui| {
                         handle_right_drag_pan(plot_ui);
                         if let Some(s) = self.current_sample() {
                             let pts: PlotPoints = downsample_lttb(&s.temp_c, &s.signal, MAX_PLOT_POINTS).into();
-                            plot_ui.line(Line::new(pts).name(format!("Sample: {}", s.label)).width(1.6_f32));
+                            plot_ui.line(Line::new(pts).name(format!("{}: {}", tr(lang, "Sample", "Próbka"), s.label)).width(1.6_f32));
                         }
                         if let Some(b) = self.current_buffer() {
                             let pts: PlotPoints = downsample_lttb(&b.temp_c, &b.signal, MAX_PLOT_POINTS).into();
                             plot_ui.line(
                                 Line::new(pts)
-                                    .name(format!("Buffer: {}", b.label))
+                                    .name(format!("{}: {}", tr(lang, "Buffer", "Bufor"), b.label))
                                     .style(LineStyle::Dashed { length: 5.0 })
                                     .width(1.3_f32),
                             );
                         }
                         if let Some(ref pd) = self.processed {
                             let pts: PlotPoints = downsample_lttb(&pd.temp_sub, &pd.sig_sub, MAX_PLOT_POINTS).into();
-                            plot_ui.line(Line::new(pts).name("Sample − Buffer").width(1.8_f32));
+                            plot_ui.line(Line::new(pts).name(tr(lang, "Sample − Buffer", "Próbka − Bufor")).width(1.8_f32));
                         }
                         // Highlight current analysis range on Raw tab
                         if let (Some(t1), Some(t2)) = (parse_f64_pl(&self.t_min_str), parse_f64_pl(&self.t_max_str)) {
@@ -2372,8 +2622,8 @@ impl eframe::App for DscApp {
                     let mut band_pre: Option<(egui::Rect, egui::Rect)> = None;
                     let mut band_post: Option<(egui::Rect, egui::Rect)> = None;
                     let p = make_dsc_plot("baseline_plot", self.reset_plots, !picking)
-                        .legend(Legend::default())
-                        .x_axis_label("Temperature (°C)")
+                        .legend(Legend::default().position(Corner::LeftTop))
+                        .x_axis_label(tr(lang, "Temperature (°C)", "Temperatura (°C)"))
                         .y_axis_label("Cp [J/(mol·K)]");
                     p.show(ui, |plot_ui| {
                         handle_right_drag_pan(plot_ui);
@@ -2389,13 +2639,13 @@ impl eframe::App for DscApp {
 
                             let cp_pts: PlotPoints =
                                 downsample_lttb(&pd.temp_cp, &pd.cp_molar, MAX_PLOT_POINTS).into();
-                            plot_ui.line(Line::new(cp_pts).name("Molar Cp").width(1.6_f32));
+                            plot_ui.line(Line::new(cp_pts).name(tr(lang, "Molar Cp", "Molowe Cp")).width(1.6_f32));
 
                             let bl_pts: PlotPoints =
                                 downsample_lttb(&pd.temp_cp, &pd.baseline, MAX_PLOT_POINTS).into();
                             plot_ui.line(
                                 Line::new(bl_pts)
-                                    .name("Baseline")
+                                    .name(tr(lang, "Baseline", "Linia bazowa"))
                                     .width(1.8_f32)
                                     .color(egui::Color32::from_rgb(244, 162, 97)),
                             );
@@ -2406,13 +2656,13 @@ impl eframe::App for DscApp {
                                     downsample_lttb(&pd.temp_cp, &pd.post_line, 200).into();
                                 plot_ui.line(
                                     Line::new(pre_pts)
-                                        .name("Pre fit")
+                                        .name(tr(lang, "Pre fit", "Dopas. Pre"))
                                         .style(LineStyle::Dashed { length: 4.0 })
                                         .width(1.0_f32),
                                 );
                                 plot_ui.line(
                                     Line::new(post_pts)
-                                        .name("Post fit")
+                                        .name(tr(lang, "Post fit", "Dopas. Post"))
                                         .style(LineStyle::Dashed { length: 4.0 })
                                         .width(1.0_f32),
                                 );
@@ -2461,15 +2711,15 @@ impl eframe::App for DscApp {
                     ui.allocate_ui(egui::vec2(avail.x, main_h), |ui| {
                         let mut band_excl: Option<(egui::Rect, egui::Rect)> = None;
                         let p = make_dsc_plot("fit_plot", self.reset_plots, !picking)
-                            .legend(Legend::default())
-                            .x_axis_label("Temperature (°C)")
+                            .legend(Legend::default().position(Corner::LeftTop))
+                            .x_axis_label(tr(lang, "Temperature (°C)", "Temperatura (°C)"))
                             .y_axis_label("Cp_excess [J/(mol·K)]");
                         p.show(ui, |plot_ui| {
                             handle_right_drag_pan(plot_ui);
                             if let Some(ref pd) = self.processed {
                                 let obs_pts: PlotPoints =
                                     downsample_lttb(&pd.temp_cp, &pd.cp_excess, MAX_PLOT_POINTS).into();
-                                plot_ui.line(Line::new(obs_pts).name("Cp_ex (obs)").width(1.5_f32));
+                                plot_ui.line(Line::new(obs_pts).name(tr(lang, "Cp_ex (obs)", "Cp_ex (pomiar)")).width(1.5_f32));
                                 if self.excl_enabled {
                                     if let (Some(a), Some(b)) = (parse_f64_pl(&self.excl_t1_str), parse_f64_pl(&self.excl_t2_str)) {
                                         band_excl = compute_band_rect(plot_ui, a, b);
@@ -2508,7 +2758,7 @@ impl eframe::App for DscApp {
                                             .collect();
                                         plot_ui.line(
                                             Line::new(prev_pts)
-                                                .name("Initial guess (p0)")
+                                                .name(tr(lang, "Initial guess (p0)", "Krzywa start. (p0)"))
                                                 .color(egui::Color32::from_rgba_unmultiplied(255, 209, 102, 220))
                                                 .style(LineStyle::Dashed { length: 6.0 })
                                                 .width(1.6_f32),
@@ -2533,7 +2783,12 @@ impl eframe::App for DscApp {
                                         downsample_lttb(&pd.temp_cp, &fr.curve_full, MAX_PLOT_POINTS).into();
                                     plot_ui.line(
                                         Line::new(fit_pts)
-                                            .name(format!("Fit: {} (R²={:.5})", fr.kind.label(), fr.r_squared))
+                                            .name(format!(
+                                                "{}: {} (R²={:.5})",
+                                                tr(lang, "Fit", "Dopas."),
+                                                fr.kind.label_i18n(lang),
+                                                fr.r_squared
+                                            ))
                                             .color(egui::Color32::from_rgb(231, 111, 81))
                                             .width(2.0_f32),
                                     );
@@ -2569,8 +2824,8 @@ impl eframe::App for DscApp {
                     ui.add_space(4.0);
                     ui.allocate_ui(egui::vec2(avail.x, res_h), |ui| {
                         make_dsc_plot("residuals_plot", self.reset_plots, true)
-                            .x_axis_label("Temperature (°C)")
-                            .y_axis_label("Residual")
+                            .x_axis_label(tr(lang, "Temperature (°C)", "Temperatura (°C)"))
+                            .y_axis_label(tr(lang, "Residual", "Reszty"))
                             .show(ui, |plot_ui| {
                                 handle_right_drag_pan(plot_ui);
                                 plot_ui.hline(HLine::new(0.0).color(egui::Color32::from_gray(120)));
@@ -2605,8 +2860,8 @@ impl eframe::App for DscApp {
                 }
                 ViewTab::Gibbs => {
                     let p = make_dsc_plot("gibbs_plot", self.reset_plots, true)
-                        .legend(Legend::default())
-                        .x_axis_label("Temperature (°C)")
+                        .legend(Legend::default().position(Corner::LeftTop))
+                        .x_axis_label(tr(lang, "Temperature (°C)", "Temperatura (°C)"))
                         .y_axis_label("ΔG(T) [kJ/mol]");
                     p.show(ui, |plot_ui| {
                         handle_right_drag_pan(plot_ui);
@@ -2633,7 +2888,11 @@ impl eframe::App for DscApp {
                 ViewTab::Table => {
                     egui::ScrollArea::both().show(ui, |ui| {
                         if self.results_table.is_empty() {
-                            ui.label("No entries yet. Click 'Add Current Result to Table' in the left panel.");
+                            ui.label(tr(
+                                lang,
+                                "No entries yet. Click 'Add Current Result to Table' in the left panel.",
+                                "Brak wpisów. Kliknij 'Dodaj wynik do tabeli' w lewym panelu.",
+                            ));
                         } else {
                             let mut remove_idx: Option<usize> = None;
                             egui::Grid::new("results_table_grid")
@@ -2641,7 +2900,7 @@ impl eframe::App for DscApp {
                                 .spacing([12.0, 4.0])
                                 .show(ui, |ui| {
                                     for h in [
-                                        "Sample",
+                                        tr(lang, "Sample", "Próbka"),
                                         "Model",
                                         "Tm [°C]",
                                         "ΔH_cal",
@@ -2650,7 +2909,7 @@ impl eframe::App for DscApp {
                                         "ΔCp",
                                         "ΔS(Tm)",
                                         "R²",
-                                        "Parameters",
+                                        tr(lang, "Parameters", "Parametry"),
                                         "",
                                     ] {
                                         ui.label(egui::RichText::new(h).strong());
@@ -2703,19 +2962,24 @@ impl eframe::App for DscApp {
                             }
                         }
                         if ui
-                            .small_button("+ Tab")
-                            .on_hover_text("Create a new independent Overlay comparison tab")
+                            .small_button(tr(lang, "+ Tab", "+ Karta"))
+                            .on_hover_text(tr(
+                                lang,
+                                "Create a new independent Overlay comparison tab",
+                                "Utwórz nową niezależną kartę porównawczą Nakładki",
+                            ))
                             .clicked()
                         {
                             let new_num = self.overlay_tabs.len() + 1;
+                            let base = tr(lang, "Overlay", "Nakładka");
                             self.overlay_tabs
-                                .push(OverlayTab::new(format!("Overlay {new_num}")));
+                                .push(OverlayTab::new(format!("{base} {new_num}")));
                             self.active_overlay_idx = self.overlay_tabs.len() - 1;
                             self.reset_plots = true;
                         }
                         ui.separator();
                         let cur_idx = self.ensure_active_overlay_tab();
-                        ui.label(egui::RichText::new("Tab:").small().weak());
+                        ui.label(egui::RichText::new(tr(lang, "Tab:", "Karta:")).small().weak());
                         ui.add(
                             egui::TextEdit::singleline(&mut self.overlay_tabs[cur_idx].name)
                                 .desired_width(130.0),
@@ -2723,7 +2987,7 @@ impl eframe::App for DscApp {
                         if self.overlay_tabs.len() > 1
                             && ui
                                 .small_button("×")
-                                .on_hover_text("Close active overlay tab")
+                                .on_hover_text(tr(lang, "Close active overlay tab", "Zamknij aktywną kartę nakładki"))
                                 .clicked()
                         {
                             remove_tab_idx = Some(cur_idx);
@@ -2737,14 +3001,22 @@ impl eframe::App for DscApp {
                     let tidx = self.ensure_active_overlay_tab();
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.overlay_heat_only, "Heat only")
-                            .on_hover_text("When adding multiple scans, include only heating scans");
+                        ui.checkbox(&mut self.overlay_heat_only, tr(lang, "Heat only", "Tylko grzanie"))
+                            .on_hover_text(tr(
+                                lang,
+                                "When adding multiple scans, include only heating scans",
+                                "Przy dodawaniu wielu skanów uwzględniaj wyłącznie skany grzania",
+                            ));
                         if ui
                             .add_enabled(
                                 !self.sample_scans.is_empty(),
-                                egui::Button::new("+ All samples"),
+                                egui::Button::new(tr(lang, "+ All samples", "+ Wszystkie próbki")),
                             )
-                            .on_hover_text("Add all scans from the current sample file to the active overlay tab")
+                            .on_hover_text(tr(
+                                lang,
+                                "Add all scans from the current sample file to the active overlay tab",
+                                "Dodaj wszystkie skany z bieżącego pliku próbki do aktywnej karty",
+                            ))
                             .clicked()
                         {
                             let heat_only = self.overlay_heat_only;
@@ -2756,7 +3028,7 @@ impl eframe::App for DscApp {
                                 .collect();
                             let n = scans.len();
                             for s in &scans {
-                                self.add_raw_scan_to_overlay(s, "Sample");
+                                self.add_raw_scan_to_overlay(s, tr(lang, "Sample", "Próbka"));
                             }
                             if n > 0 {
                                 self.reset_plots = true;
@@ -2769,9 +3041,13 @@ impl eframe::App for DscApp {
                         if ui
                             .add_enabled(
                                 !self.buffer_scans.is_empty() || self.current_buffer().is_some(),
-                                egui::Button::new("+ All buffers"),
+                                egui::Button::new(tr(lang, "+ All buffers", "+ Wszystkie bufory")),
                             )
-                            .on_hover_text("Add all scans from the current buffer file (or selected rescan) to the active overlay tab")
+                            .on_hover_text(tr(
+                                lang,
+                                "Add all scans from the current buffer file (or selected rescan) to the active overlay tab",
+                                "Dodaj wszystkie skany z bieżącego pliku buforu (lub wybranego reskanu) do aktywnej karty",
+                            ))
                             .clicked()
                         {
                             let heat_only = self.overlay_heat_only;
@@ -2786,7 +3062,7 @@ impl eframe::App for DscApp {
                             };
                             let n = scans.len();
                             for s in &scans {
-                                self.add_raw_scan_to_overlay(s, "Buffer");
+                                self.add_raw_scan_to_overlay(s, tr(lang, "Buffer", "Bufor"));
                             }
                             if n > 0 {
                                 self.reset_plots = true;
@@ -2797,22 +3073,36 @@ impl eframe::App for DscApp {
                             }
                         }
                         if ui
-                            .add_enabled(!self.sample_scans.is_empty(), egui::Button::new("+ Sample"))
-                            .on_hover_text("Add only the currently selected sample scan")
+                            .add_enabled(
+                                !self.sample_scans.is_empty(),
+                                egui::Button::new(tr(lang, "+ Sample", "+ Próbka")),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Add only the currently selected sample scan",
+                                "Dodaj tylko aktualnie wybrany skan próbki",
+                            ))
                             .clicked()
                         {
                             if let Some(s) = self.current_sample().cloned() {
-                                self.add_raw_scan_to_overlay(&s, "Sample");
+                                self.add_raw_scan_to_overlay(&s, tr(lang, "Sample", "Próbka"));
                                 self.reset_plots = true;
                             }
                         }
                         if ui
-                            .add_enabled(self.current_buffer().is_some(), egui::Button::new("+ Buffer"))
-                            .on_hover_text("Add only the currently selected buffer scan")
+                            .add_enabled(
+                                self.current_buffer().is_some(),
+                                egui::Button::new(tr(lang, "+ Buffer", "+ Bufor")),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Add only the currently selected buffer scan",
+                                "Dodaj tylko aktualnie wybrany skan buforu",
+                            ))
                             .clicked()
                         {
                             if let Some(b) = self.current_buffer().cloned() {
-                                self.add_raw_scan_to_overlay(&b, "Buffer");
+                                self.add_raw_scan_to_overlay(&b, tr(lang, "Buffer", "Bufor"));
                                 self.reset_plots = true;
                             }
                         }
@@ -2828,25 +3118,32 @@ impl eframe::App for DscApp {
                         {
                             self.add_processed_fit_to_overlay();
                         }
-                        if ui.button("Add file(s)...").clicked() {
+                        if ui.button(tr(lang, "Add file(s)...", "Dodaj plik(i)...")).clicked() {
                             self.add_files_to_overlay_dialog();
                         }
                         ui.separator();
-                        if ui.button("Auto-stack").clicked() {
+                        if ui.button(tr(lang, "Auto-stack", "Rozsuń (stos)")).clicked() {
                             self.auto_stack_overlay();
                         }
-                        if ui.button("Zero Y").clicked() {
+                        if ui.button(tr(lang, "Zero Y", "Wyzeruj Y")).clicked() {
                             for c in &mut self.overlay_tabs[tidx].curves {
                                 c.y_offset = 0.0;
                             }
                             self.reset_plots = true;
                         }
-                        ui.checkbox(&mut self.overlay_tabs[tidx].subtract_first, "Subtract 1st")
-                            .on_hover_text("Subtract the first visible curve in this tab (interpolated onto each curve's temperature grid)");
-                        if ui.button("Export CSV").clicked() {
+                        ui.checkbox(
+                            &mut self.overlay_tabs[tidx].subtract_first,
+                            tr(lang, "Subtract 1st", "Odejmij 1."),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "Subtract the first visible curve in this tab (interpolated onto each curve's temperature grid)",
+                            "Odejmij pierwszą widoczną krzywą z tej karty (interpolowaną na siatkę temperatur każdej krzywej)",
+                        ));
+                        if ui.button(tr(lang, "Export CSV", "Eksportuj CSV")).clicked() {
                             self.export_overlay_dialog();
                         }
-                        if ui.button("Clear").clicked() {
+                        if ui.button(tr(lang, "Clear", "Wyczyść")).clicked() {
                             self.overlay_tabs[tidx].curves.clear();
                             self.reset_plots = true;
                         }
@@ -2865,16 +3162,16 @@ impl eframe::App for DscApp {
                         None
                     };
                     let y_lbl = if sub_first {
-                        "ΔSignal (vs 1st)"
+                        tr(lang, "ΔSignal (vs 1st)", "ΔSygnał (wzgl. 1.)")
                     } else {
-                        "Signal + Offset"
+                        tr(lang, "Signal + Offset", "Sygnał + Przesunięcie")
                     };
 
                     make_dsc_plot("overlay_plot", self.reset_plots, true)
                         .height(plot_height)
-                        .x_axis_label("Temperature [°C]")
+                        .x_axis_label(tr(lang, "Temperature [°C]", "Temperatura [°C]"))
                         .y_axis_label(y_lbl)
-                        .legend(Legend::default())
+                        .legend(Legend::default().position(Corner::LeftTop))
                         .show(ui, |plot_ui| {
                             handle_right_drag_pan(plot_ui);
                             for c in &self.overlay_tabs[tidx].curves {
@@ -2914,9 +3211,11 @@ impl eframe::App for DscApp {
                     ui.separator();
                     if self.overlay_tabs[tidx].curves.is_empty() {
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(tr(
+                                lang,
                                 "No curves in this tab yet. Use '+ All samples', '+ All buffers', 'Add file(s)...', or '+ Overlay' from Project / CSC Explorer.",
-                            )
+                                "Brak krzywych w tej karcie. Użyj '+ Wszystkie próbki', '+ Wszystkie bufory', 'Dodaj plik(i)...' lub '+ Nakładka' z Eksploratora projektu / CSC.",
+                            ))
                             .weak(),
                         );
                     } else {
@@ -2929,7 +3228,15 @@ impl eframe::App for DscApp {
                                     .striped(true)
                                     .spacing([10.0, 3.0])
                                     .show(ui, |ui| {
-                                        for h in ["Show", "", "Name", "Pts / Unit", "Meta", "Y Offset", ""] {
+                                        for h in [
+                                            tr(lang, "Show", "Pokaż"),
+                                            "",
+                                            tr(lang, "Name", "Nazwa"),
+                                            tr(lang, "Pts / Unit", "Pkt / Jedn."),
+                                            "Meta",
+                                            tr(lang, "Y Offset", "Przes. Y"),
+                                            "",
+                                        ] {
                                             ui.label(egui::RichText::new(h).strong().small());
                                         }
                                         ui.end_row();
@@ -3030,26 +3337,38 @@ impl eframe::App for DscApp {
                                 ));
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Save Project (.dscproj)").clicked() {
+                                if ui.button(tr(lang, "Save Project (.dscproj)", "Zapisz projekt (.dscproj)")).clicked() {
                                     action_save_project = true;
                                 }
                                 if ui
-                                    .button("Import -> Project")
-                                    .on_hover_text("Copy all folders & scans from this .csc archive into your DSC Toolbox Project Explorer")
+                                    .button(tr(lang, "Import -> Project", "Importuj -> Projekt"))
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "Copy all folders & scans from this .csc archive into your DSC Toolbox Project Explorer",
+                                        "Skopiuj wszystkie katalogi i skany z pliku .csc do Eksploratora projektu",
+                                    ))
                                     .clicked()
                                 {
                                     action_import_to_project = true;
                                 }
                                 if ui
-                                    .button("+ Heating -> Overlay")
-                                    .on_hover_text("Add all heating scans from the selected folder (or all folders) to the active Overlay tab")
+                                    .button(tr(lang, "+ Heating -> Overlay", "+ Grzanie -> Nakładka"))
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "Add all heating scans from the selected folder (or all folders) to the active Overlay tab",
+                                        "Dodaj wszystkie skany grzania z wybranego katalogu (lub całości) do aktywnej karty Nakładki",
+                                    ))
                                     .clicked()
                                 {
                                     action_add_folder_heating_overlay = true;
                                 }
                                 if ui
-                                    .button("Import Saved Results -> Table")
-                                    .on_hover_text("Copy all saved NanoAnalyze Tm / dH / dS values into tab 5 Results")
+                                    .button(tr(lang, "Import Saved Results -> Table", "Importuj wyniki -> Tabela"))
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "Copy all saved NanoAnalyze Tm / dH / dS values into tab 5 Results",
+                                        "Skopiuj zapisane w NanoAnalyze wartości Tm / dH / dS do karty 5 Wyniki",
+                                    ))
                                     .clicked()
                                 {
                                     action_import_results = true;
@@ -3062,14 +3381,27 @@ impl eframe::App for DscApp {
                         .resizable(true)
                         .default_width(240.0)
                         .show(ctx, |ui| {
-                            ui.label(egui::RichText::new("Folders (.dsc sources)").strong());
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    lang,
+                                    "Folders (.dsc sources)",
+                                    "Katalogi (źródła .dsc)",
+                                ))
+                                .strong(),
+                            );
                             ui.separator();
                             egui::ScrollArea::vertical().show(ui, |ui| {
                                 if let Some(ref proj) = self.csc_project {
                                     let total = proj.entries.len();
                                     let all_sel = self.csc_selected_folder_id.is_none();
                                     if ui
-                                        .selectable_label(all_sel, format!("All folders ({total})"))
+                                        .selectable_label(
+                                            all_sel,
+                                            format!(
+                                                "{} ({total})",
+                                                tr(lang, "All folders", "Wszystkie katalogi")
+                                            ),
+                                        )
                                         .clicked()
                                     {
                                         self.csc_selected_folder_id = None;
@@ -3100,20 +3432,20 @@ impl eframe::App for DscApp {
                                     .spacing([10.0, 4.0])
                                     .show(ui, |ui| {
                                         for h in [
-                                            "Actions",
-                                            "Folder",
-                                            "Scan",
-                                            "Dir",
-                                            "Pts",
-                                            "T range [°C]",
-                                            "Rate",
+                                            tr(lang, "Actions", "Akcje"),
+                                            tr(lang, "Folder", "Katalog"),
+                                            tr(lang, "Scan", "Skan"),
+                                            tr(lang, "Dir", "Kier."),
+                                            tr(lang, "Pts", "Pkt"),
+                                            tr(lang, "T range [°C]", "Zakres T [°C]"),
+                                            tr(lang, "Rate", "Szybkość"),
                                             "MW",
-                                            "Conc",
-                                            "Vol [mL]",
-                                            "Saved Tm",
-                                            "Saved ΔH",
-                                            "Saved ΔS",
-                                            "Fit pts",
+                                            tr(lang, "Conc", "Stęż."),
+                                            tr(lang, "Vol [mL]", "Obj. [mL]"),
+                                            tr(lang, "Saved Tm", "Zapis. Tm"),
+                                            tr(lang, "Saved ΔH", "Zapis. ΔH"),
+                                            tr(lang, "Saved ΔS", "Zapis. ΔS"),
+                                            tr(lang, "Fit pts", "Pkt fitu"),
                                         ] {
                                             ui.label(egui::RichText::new(h).strong());
                                         }
@@ -3126,19 +3458,19 @@ impl eframe::App for DscApp {
                                                 }
                                             }
                                             ui.horizontal(|ui| {
-                                                if ui.small_button("Sample").clicked() {
+                                                if ui.small_button(tr(lang, "Sample", "Próbka")).clicked() {
                                                     action_load_sample = Some(idx);
                                                 }
-                                                if ui.small_button("Buffer").clicked() {
+                                                if ui.small_button(tr(lang, "Buffer", "Bufor")).clicked() {
                                                     action_load_buffer = Some(idx);
                                                 }
-                                                if ui.small_button("+ Overlay").clicked() {
+                                                if ui.small_button(tr(lang, "+ Overlay", "+ Nakładka")).clicked() {
                                                     action_add_overlay = Some(idx);
                                                 }
                                             });
                                             ui.label(&e.folder_name);
                                             ui.label(&e.scan_name);
-                                            ui.label(e.scan.direction_str());
+                                            ui.label(dir_label(lang, e.scan.is_heating));
                                             ui.label(format!("{}", e.scan.temp_c.len()));
                                             let (t0, t1) = e.scan.temp_bounds();
                                             ui.label(format!("{t0:.0}–{t1:.0}"));
@@ -3445,12 +3777,12 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.3.0 — Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.4.0 — Analizator kalorymetrii DSC / Calorimetry Analyzer"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "DSC Toolbox 2.3.0",
+        "DSC Toolbox 2.4.0",
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, true);

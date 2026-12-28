@@ -4,6 +4,7 @@ use std::path::Path;
 use eframe::egui;
 use rfd::FileDialog;
 
+use crate::i18n::{dir_label, tr};
 use crate::io_export::{AnalysisRecord, OverlayCurve, ProjectScanRecord};
 use crate::models::{eval_components, eval_model, FitResult};
 use crate::readers::{read_dsc_or_ascii, RawScan};
@@ -431,11 +432,15 @@ impl DscApp {
         let mut act_del_scan: Option<u64> = None;
         let mut act_overlay_folder_heat = false;
 
+        let lang = self.lang;
         let title = format!(
-            "Project Explorer — {} ({} scans · {} analyses)",
+            "{} — {} ({} {} · {} {})",
+            tr(lang, "Project Explorer", "Eksplorator projektu"),
             self.project_name,
             self.project_scans.len(),
-            self.project_analyses.len()
+            tr(lang, "scans", "skanów"),
+            self.project_analyses.len(),
+            tr(lang, "analyses", "analiz"),
         );
 
         ctx.show_viewport_immediate(
@@ -450,28 +455,31 @@ impl DscApp {
 
                 egui::TopBottomPanel::top("proj_top_bar").show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Project:").strong());
+                        ui.label(egui::RichText::new(tr(lang, "Project:", "Projekt:")).strong());
                         ui.add(
                             egui::TextEdit::singleline(&mut self.project_name).desired_width(190.0),
                         );
                         ui.separator();
-                        if ui.button("Add File(s)...").clicked() {
+                        if ui.button(tr(lang, "Add File(s)...", "Dodaj plik(i)...")).clicked() {
                             act_add_files = true;
                         }
                         if ui
                             .add_enabled(
                                 self.csc_project.is_some(),
-                                egui::Button::new("Import open .csc"),
+                                egui::Button::new(tr(lang, "Import open .csc", "Importuj otwarty .csc")),
                             )
                             .clicked()
                         {
                             act_import_csc = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Open Project").clicked() {
+                            if ui.button(tr(lang, "Open Project", "Otwórz projekt")).clicked() {
                                 act_open = true;
                             }
-                            if ui.button("Save Project (.dscproj)").clicked() {
+                            if ui
+                                .button(tr(lang, "Save Project (.dscproj)", "Zapisz projekt (.dscproj)"))
+                                .clicked()
+                            {
                                 act_save = true;
                             }
                         });
@@ -480,13 +488,14 @@ impl DscApp {
 
                 egui::SidePanel::left("proj_left_panel")
                     .resizable(true)
-                    .default_width(250.0)
+                    .default_width(260.0)
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Analyses ({})",
+                                        "{} ({})",
+                                        tr(lang, "Analyses", "Analizy"),
                                         self.project_analyses.len()
                                     ))
                                     .strong(),
@@ -495,10 +504,12 @@ impl DscApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .small_button("+ New")
-                                            .on_hover_text(
-                                                "Save current workspace as a new independent analysis",
-                                            )
+                                            .small_button(tr(lang, "Add Current", "Dodaj bieżącą"))
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "Add the current workspace state as a saved analysis in this project",
+                                                "Dodaj aktualny stan przestrzeni roboczej jako zapisaną analizę w tym projekcie",
+                                            ))
                                             .clicked()
                                         {
                                             act_new_analysis = true;
@@ -508,9 +519,13 @@ impl DscApp {
                             });
                             if self.project_analyses.is_empty() {
                                 ui.label(
-                                    egui::RichText::new("No saved analyses yet.")
-                                        .small()
-                                        .weak(),
+                                    egui::RichText::new(tr(
+                                        lang,
+                                        "No saved analyses yet.",
+                                        "Brak zapisanych analiz.",
+                                    ))
+                                    .small()
+                                    .weak(),
                                 );
                             } else {
                                 for a in &self.project_analyses {
@@ -525,7 +540,7 @@ impl DscApp {
                                     } else {
                                         String::new()
                                     };
-                                    let prefix = if is_act { "● " } else { "" };
+                                    let prefix = if is_act { "▶ " } else { "" };
                                     if ui
                                         .selectable_label(is_sel, format!("{prefix}{}{badge}", a.name))
                                         .clicked()
@@ -536,7 +551,7 @@ impl DscApp {
                             }
 
                             ui.separator();
-                            ui.label(egui::RichText::new("Data Folders").strong());
+                            ui.label(egui::RichText::new(tr(lang, "Data Folders", "Katalogi danych")).strong());
                             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
                             for r in &self.project_scans {
                                 *counts.entry(r.folder.clone()).or_insert(0) += 1;
@@ -544,7 +559,11 @@ impl DscApp {
                             if ui
                                 .selectable_label(
                                     self.proj_selected_folder.is_none(),
-                                    format!("All folders ({})", self.project_scans.len()),
+                                    format!(
+                                        "{} ({})",
+                                        tr(lang, "All folders", "Wszystkie katalogi"),
+                                        self.project_scans.len()
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -563,11 +582,17 @@ impl DscApp {
                             if ui
                                 .add_enabled(
                                     !self.project_scans.is_empty(),
-                                    egui::Button::new("+ Folder -> Active Overlay"),
+                                    egui::Button::new(tr(
+                                        lang,
+                                        "+ Folder -> Active Overlay",
+                                        "+ Katalog -> Aktywna nakładka",
+                                    )),
                                 )
-                                .on_hover_text(
+                                .on_hover_text(tr(
+                                    lang,
                                     "Add scans from the selected folder to the active Overlay tab (respects 'Heat only')",
-                                )
+                                    "Dodaj skany z wybranego katalogu do aktywnej karty Nakładki (uwzględnia 'Tylko grzanie')",
+                                ))
                                 .clicked()
                             {
                                 act_overlay_folder_heat = true;
@@ -595,28 +620,32 @@ impl DscApp {
                             let a = &mut self.project_analyses[pos];
                             egui::Frame::group(ui.style()).show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new("Analysis:").strong());
+                                    ui.label(egui::RichText::new(tr(lang, "Analysis:", "Analiza:")).strong());
                                     ui.add(
                                         egui::TextEdit::singleline(&mut a.name)
                                             .desired_width(210.0),
                                     );
-                                    if ui.button("Open").clicked() {
+                                    if ui.button(tr(lang, "Open", "Otwórz")).clicked() {
                                         act_open_analysis = Some(sel_id);
                                     }
                                     if ui
-                                        .button("Update from Workspace")
-                                        .on_hover_text("Overwrite this analysis with current workspace settings & results")
+                                        .button(tr(lang, "Update from Workspace", "Aktualizuj z bieżącej"))
+                                        .on_hover_text(tr(
+                                            lang,
+                                            "Overwrite this analysis with current workspace settings & results",
+                                            "Nadpisz tę analizę bieżącymi ustawieniami i wynikami z głównego okna",
+                                        ))
                                         .clicked()
                                     {
                                         act_update_analysis = Some(sel_id);
                                     }
-                                    if ui.button("Duplicate").clicked() {
+                                    if ui.button(tr(lang, "Duplicate", "Duplikuj")).clicked() {
                                         act_dup_analysis = Some(sel_id);
                                     }
                                     if ui
                                         .add_enabled(
                                             !a.temp_cp.is_empty() && a.temp_cp.len() == a.cp_excess.len(),
-                                            egui::Button::new("+ Cp_ex -> Overlay"),
+                                            egui::Button::new(tr(lang, "+ Cp_ex -> Overlay", "+ Cp_ex -> Nakładka")),
                                         )
                                         .clicked()
                                     {
@@ -625,22 +654,29 @@ impl DscApp {
                                     if ui
                                         .add_enabled(
                                             !a.temp_cp.is_empty() && a.temp_cp.len() == a.fit_curve.len(),
-                                            egui::Button::new("+ Fit -> Overlay"),
+                                            egui::Button::new(tr(lang, "+ Fit -> Overlay", "+ Fit -> Nakładka")),
                                         )
                                         .clicked()
                                     {
                                         act_overlay_analysis_fit = Some(sel_id);
                                     }
-                                    if ui.button("Delete").clicked() {
+                                    if ui.button(tr(lang, "Delete", "Usuń")).clicked() {
                                         act_del_analysis = Some(sel_id);
                                     }
                                 });
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(format!("Sample: {s_name}"));
+                                    ui.label(format!("{}: {s_name}", tr(lang, "Sample", "Próbka")));
                                     ui.separator();
-                                    ui.label(format!("Buffer: {b_name}"));
+                                    ui.label(format!("{}: {b_name}", tr(lang, "Buffer", "Bufor")));
                                     ui.separator();
-                                    ui.label(format!("MW={} kDa · Conc={} mg/mL · Vol={} mL", a.mw_kda, a.conc_mg_ml, a.vol_ml));
+                                    ui.label(format!(
+                                        "MW={} kDa · {}={} mg/mL · {}={} mL",
+                                        a.mw_kda,
+                                        tr(lang, "Conc", "Stęż."),
+                                        a.conc_mg_ml,
+                                        tr(lang, "Vol", "Obj."),
+                                        a.vol_ml
+                                    ));
                                     if let Some(tm) = a.tm_c {
                                         ui.separator();
                                         ui.label(format!("Tm={tm:.2} °C"));
@@ -655,7 +691,7 @@ impl DscApp {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label("Note:");
+                                    ui.label(tr(lang, "Note:", "Notatka:"));
                                     ui.add(
                                         egui::TextEdit::singleline(&mut a.note)
                                             .desired_width(f32::INFINITY),
@@ -666,13 +702,15 @@ impl DscApp {
                         }
                     }
 
-                    ui.label(egui::RichText::new("Project Scan Library").strong());
+                    ui.label(egui::RichText::new(tr(lang, "Project Scan Library", "Biblioteka skanów projektu")).strong());
                     ui.separator();
                     if self.project_scans.is_empty() {
                         ui.label(
-                            egui::RichText::new(
-                                "Library is empty. Click 'Add File(s)...', 'Import open .csc', or save an analysis from the main window.",
-                            )
+                            egui::RichText::new(tr(
+                                lang,
+                                "Library is empty. Click 'Add File(s)...', 'Import open .csc', or 'Add Current' from the main window.",
+                                "Biblioteka jest pusta. Kliknij 'Dodaj plik(i)...', 'Importuj otwarty .csc' lub 'Dodaj bieżącą'.",
+                            ))
                             .weak(),
                         );
                     } else {
@@ -682,16 +720,16 @@ impl DscApp {
                                 .spacing([10.0, 4.0])
                                 .show(ui, |ui| {
                                     for h in [
-                                        "Actions",
-                                        "Folder",
-                                        "Scan",
-                                        "Dir",
-                                        "Pts",
+                                        tr(lang, "Actions", "Akcje"),
+                                        tr(lang, "Folder", "Katalog"),
+                                        tr(lang, "Scan", "Skan"),
+                                        tr(lang, "Dir", "Kier."),
+                                        tr(lang, "Pts", "Pkt"),
                                         "T [°C]",
-                                        "Rate",
+                                        tr(lang, "Rate", "Szybkość"),
                                         "MW",
-                                        "Conc",
-                                        "Vol [mL]",
+                                        tr(lang, "Conc", "Stęż."),
+                                        tr(lang, "Vol [mL]", "Obj. [mL]"),
                                         "",
                                     ] {
                                         ui.label(egui::RichText::new(h).strong());
@@ -704,19 +742,19 @@ impl DscApp {
                                             }
                                         }
                                         ui.horizontal(|ui| {
-                                            if ui.small_button("Sample").clicked() {
+                                            if ui.small_button(tr(lang, "Sample", "Próbka")).clicked() {
                                                 act_load_sample = Some(rec.id);
                                             }
-                                            if ui.small_button("Buffer").clicked() {
+                                            if ui.small_button(tr(lang, "Buffer", "Bufor")).clicked() {
                                                 act_load_buffer = Some(rec.id);
                                             }
-                                            if ui.small_button("+ Overlay").clicked() {
+                                            if ui.small_button(tr(lang, "+ Overlay", "+ Nakładka")).clicked() {
                                                 act_overlay_scan = Some(rec.id);
                                             }
                                         });
                                         ui.label(&rec.folder);
                                         ui.label(&rec.scan.label);
-                                        ui.label(rec.scan.direction_str());
+                                        ui.label(dir_label(lang, rec.scan.is_heating));
                                         ui.label(format!("{}", rec.scan.temp_c.len()));
                                         let (t0, t1) = rec.scan.temp_bounds();
                                         ui.label(format!("{t0:.0}–{t1:.0}"));

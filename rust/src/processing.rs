@@ -14,10 +14,17 @@ pub enum BaselineMethod {
 
 impl BaselineMethod {
     pub fn label(self) -> &'static str {
-        match self {
-            BaselineMethod::MinimumShift => "Minimum shift (Y − min)",
-            BaselineMethod::Linear => "Linear (pre -> post)",
-            BaselineMethod::SigmoidalProgress => "Sigmoidal progress (ΔCp)",
+        self.label_i18n(crate::i18n::Lang::En)
+    }
+
+    pub fn label_i18n(self, lang: crate::i18n::Lang) -> &'static str {
+        match (lang, self) {
+            (crate::i18n::Lang::En, BaselineMethod::MinimumShift) => "Minimum shift (Y − min)",
+            (crate::i18n::Lang::En, BaselineMethod::Linear) => "Linear (pre -> post)",
+            (crate::i18n::Lang::En, BaselineMethod::SigmoidalProgress) => "Sigmoidal progress (ΔCp)",
+            (crate::i18n::Lang::Pl, BaselineMethod::MinimumShift) => "Przesunięcie minimum (Y − min)",
+            (crate::i18n::Lang::Pl, BaselineMethod::Linear) => "Liniowa (pre -> post)",
+            (crate::i18n::Lang::Pl, BaselineMethod::SigmoidalProgress) => "Sigmoidalna postępowa (ΔCp)",
         }
     }
 

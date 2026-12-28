@@ -30,26 +30,50 @@ pub enum ModelKind {
 
 impl ModelKind {
     pub fn label(self) -> &'static str {
-        match self {
-            ModelKind::TwoState => "Two-State Equilibrium (N <=> U)",
-            ModelKind::TwoStateScaled => "Two-State Scaled (Aw, N <=> U)",
-            ModelKind::TwoStateDeltaCp => "Two-State with ΔCp (N <=> U, ΔCp)",
-            ModelKind::TwoStateScaledDeltaCp => "Two-State Scaled + ΔCp (Aw, ΔCp)",
-            ModelKind::MultiTwoState2 => "Deconvolution: 2 × Two-State",
-            ModelKind::MultiTwoStateScaled2 => "Deconvolution: 2 × Two-State Scaled (Aw)",
-            ModelKind::MultiTwoState3 => "Deconvolution: 3 × Two-State",
-            ModelKind::MultiTwoStateScaled3 => "Deconvolution: 3 × Two-State Scaled (Aw)",
-            ModelKind::ThreeStateSequential => "Three-State Sequential (N <=> I <=> U)",
-            ModelKind::ThreeStateSequentialScaled => "Three-State Sequential Scaled (Aw, N <=> I <=> U)",
-            ModelKind::DimerDissociation => "Dimer Dissociation (N₂ <=> 2U)",
-            ModelKind::DimerDissociationScaled => "Dimer Dissociation Scaled (Aw, N₂ <=> 2U)",
-            ModelKind::Irreversible => "Irreversible Kinetic (N -> D)",
-            ModelKind::IrreversibleScaled => "Irreversible Scaled (Aw, N -> D)",
-            ModelKind::IrreversibleTwoStep => "Two-Step Irreversible (N -> I -> D)",
-            ModelKind::LumryEyring => "Lumry–Eyring (N <=> U -> D)",
-            ModelKind::LumryEyringScaled => "Lumry–Eyring Scaled (Aw, N <=> U -> D)",
-            ModelKind::ZimmBragg => "Zimm–Bragg (in water)",
-            ModelKind::ZimmBraggScaled => "Zimm–Bragg Scaled (Aw, in water)",
+        self.label_i18n(crate::i18n::Lang::En)
+    }
+
+    pub fn label_i18n(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::Lang;
+        match (lang, self) {
+            (Lang::En, ModelKind::TwoState) => "Two-State Equilibrium (N <=> U)",
+            (Lang::En, ModelKind::TwoStateScaled) => "Two-State Scaled (Aw, N <=> U)",
+            (Lang::En, ModelKind::TwoStateDeltaCp) => "Two-State with ΔCp (N <=> U, ΔCp)",
+            (Lang::En, ModelKind::TwoStateScaledDeltaCp) => "Two-State Scaled + ΔCp (Aw, ΔCp)",
+            (Lang::En, ModelKind::MultiTwoState2) => "Deconvolution: 2 × Two-State",
+            (Lang::En, ModelKind::MultiTwoStateScaled2) => "Deconvolution: 2 × Two-State Scaled (Aw)",
+            (Lang::En, ModelKind::MultiTwoState3) => "Deconvolution: 3 × Two-State",
+            (Lang::En, ModelKind::MultiTwoStateScaled3) => "Deconvolution: 3 × Two-State Scaled (Aw)",
+            (Lang::En, ModelKind::ThreeStateSequential) => "Three-State Sequential (N <=> I <=> U)",
+            (Lang::En, ModelKind::ThreeStateSequentialScaled) => "Three-State Sequential Scaled (Aw, N <=> I <=> U)",
+            (Lang::En, ModelKind::DimerDissociation) => "Dimer Dissociation (N₂ <=> 2U)",
+            (Lang::En, ModelKind::DimerDissociationScaled) => "Dimer Dissociation Scaled (Aw, N₂ <=> 2U)",
+            (Lang::En, ModelKind::Irreversible) => "Irreversible Kinetic (N -> D)",
+            (Lang::En, ModelKind::IrreversibleScaled) => "Irreversible Scaled (Aw, N -> D)",
+            (Lang::En, ModelKind::IrreversibleTwoStep) => "Two-Step Irreversible (N -> I -> D)",
+            (Lang::En, ModelKind::LumryEyring) => "Lumry–Eyring (N <=> U -> D)",
+            (Lang::En, ModelKind::LumryEyringScaled) => "Lumry–Eyring Scaled (Aw, N <=> U -> D)",
+            (Lang::En, ModelKind::ZimmBragg) => "Zimm–Bragg (in water)",
+            (Lang::En, ModelKind::ZimmBraggScaled) => "Zimm–Bragg Scaled (Aw, in water)",
+            (Lang::Pl, ModelKind::TwoState) => "Dwustanowy równowagowy (N <=> U)",
+            (Lang::Pl, ModelKind::TwoStateScaled) => "Dwustanowy skalowany (Aw, N <=> U)",
+            (Lang::Pl, ModelKind::TwoStateDeltaCp) => "Dwustanowy z ΔCp (N <=> U, ΔCp)",
+            (Lang::Pl, ModelKind::TwoStateScaledDeltaCp) => "Dwustanowy skalowany + ΔCp (Aw, ΔCp)",
+            (Lang::Pl, ModelKind::MultiTwoState2) => "Dekonwolucja: 2 × dwustanowy",
+            (Lang::Pl, ModelKind::MultiTwoStateScaled2) => "Dekonwolucja: 2 × dwustanowy skal. (Aw)",
+            (Lang::Pl, ModelKind::MultiTwoState3) => "Dekonwolucja: 3 × dwustanowy",
+            (Lang::Pl, ModelKind::MultiTwoStateScaled3) => "Dekonwolucja: 3 × dwustanowy skal. (Aw)",
+            (Lang::Pl, ModelKind::ThreeStateSequential) => "Trójstanowy sekwencyjny (N <=> I <=> U)",
+            (Lang::Pl, ModelKind::ThreeStateSequentialScaled) => "Trójstanowy sekw. skalowany (Aw)",
+            (Lang::Pl, ModelKind::DimerDissociation) => "Dysocjacja dimeru (N₂ <=> 2U)",
+            (Lang::Pl, ModelKind::DimerDissociationScaled) => "Dysocjacja dimeru skal. (Aw, N₂ <=> 2U)",
+            (Lang::Pl, ModelKind::Irreversible) => "Nieodwracalny kinetyczny (N -> D)",
+            (Lang::Pl, ModelKind::IrreversibleScaled) => "Nieodwracalny skalowany (Aw, N -> D)",
+            (Lang::Pl, ModelKind::IrreversibleTwoStep) => "Dwuetapowy nieodwracalny (N -> I -> D)",
+            (Lang::Pl, ModelKind::LumryEyring) => "Lumry–Eyring (N <=> U -> D)",
+            (Lang::Pl, ModelKind::LumryEyringScaled) => "Lumry–Eyring skalowany (Aw, N <=> U -> D)",
+            (Lang::Pl, ModelKind::ZimmBragg) => "Zimm–Bragg (w wodzie)",
+            (Lang::Pl, ModelKind::ZimmBraggScaled) => "Zimm–Bragg skalowany (Aw, w wodzie)",
         }
     }
 
