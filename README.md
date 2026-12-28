@@ -19,6 +19,14 @@
 > - **Windows:** If SmartScreen warns about an unrecognized app, click *More info -> Run anyway*.  
 > - **Linux:** Extract with `tar -xzf DSC_Toolbox_2.4.2_Linux_x86_64.tar.gz` and run `./DSC_Toolbox`.
 
+## Documentation & Manuals
+
+| Audience | Language | PDF Guide |
+|---|---|---|
+| **Professionals / Technical Reference** (19 models, formats, benchmarks, troubleshooting) | EN | [DSC_Toolbox_Professional_Manual_EN.pdf](docs/DSC_Toolbox_Professional_Manual_EN.pdf) |
+| **Students — Chemistry** ($A \rightleftharpoons B$, Kirchhoff & Gibbs–Helmholtz) | PL / EN | [PL](docs/DSC_Toolbox_Student_Guide_Chemistry_PL.pdf) · [EN](docs/DSC_Toolbox_Student_Guide_Chemistry_EN.pdf) |
+| **Students — Biotechnology** (protein denaturation, $N \rightleftharpoons U$, $\Delta C_p$, rescans) | PL / EN | [PL](docs/DSC_Toolbox_Student_Guide_Biotech_PL.pdf) · [EN](docs/DSC_Toolbox_Student_Guide_Biotech_EN.pdf) |
+
 ---
 
 Lightweight, native **Differential Scanning Calorimetry (DSC)** analysis tool for protein thermal denaturation thermodynamics — built in **Rust** (`eframe`/`egui_plot` + `nalgebra` + `flate2`) as a fast, modern replacement for the legacy CSC / TA Instruments NanoAnalyze workflow.
