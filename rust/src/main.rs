@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
-use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, VLine};
+use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, Polygon, VLine};
 use rfd::FileDialog;
 
 use io_export::{
@@ -34,9 +34,38 @@ enum ViewTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickMode {
     None,
+    AnalysisRange,
     Pre,
     Post,
     Exclude,
+}
+
+fn parse_f64_pl(s: &str) -> Option<f64> {
+    s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn draw_temp_band(
+    plot_ui: &mut egui_plot::PlotUi,
+    x1: f64,
+    x2: f64,
+    y_lo: f64,
+    y_hi: f64,
+    fill: egui::Color32,
+    edge: egui::Color32,
+    name: &str,
+) {
+    let a = x1.min(x2);
+    let b = x1.max(x2);
+    if (b - a).abs() > 1e-6 && y_hi > y_lo {
+        let poly = Polygon::new(vec![[a, y_lo], [b, y_lo], [b, y_hi], [a, y_hi]])
+            .fill_color(fill)
+            .stroke(egui::Stroke::new(1.0_f32, edge))
+            .name(name);
+        plot_ui.polygon(poly);
+    } else {
+        plot_ui.vline(VLine::new(a).color(edge));
+        plot_ui.vline(VLine::new(b).color(edge));
+    }
 }
 
 fn make_dsc_plot<'a>(id: &'a str, reset: bool, allow_box_zoom: bool) -> Plot<'a> {
@@ -251,11 +280,49 @@ impl DscApp {
             let t_max = hi - span * 0.02;
             self.t_min_str = format!("{t_min:.1}");
             self.t_max_str = format!("{t_max:.1}");
-            let trim_span = (t_max - t_min).max(10.0);
-            self.pre_t1_str = format!("{:.1}", t_min + trim_span * 0.05);
-            self.pre_t2_str = format!("{:.1}", t_min + trim_span * 0.25);
-            self.post_t1_str = format!("{:.1}", t_max - trim_span * 0.18);
-            self.post_t2_str = format!("{:.1}", t_max - trim_span * 0.03);
+            self.suggest_pre_post_for_range(t_min, t_max);
+        }
+    }
+
+    fn suggest_pre_post_for_range(&mut self, t_min: f64, t_max: f64) {
+        let trim_span = (t_max - t_min).max(10.0);
+        self.pre_t1_str = format!("{:.1}", t_min + trim_span * 0.05);
+        self.pre_t2_str = format!("{:.1}", t_min + trim_span * 0.25);
+        self.post_t1_str = format!("{:.1}", t_max - trim_span * 0.18);
+        self.post_t2_str = format!("{:.1}", t_max - trim_span * 0.03);
+    }
+
+    fn ensure_pre_post_inside_range(&mut self, t_min: f64, t_max: f64) {
+        let lo = t_min.min(t_max);
+        let hi = t_min.max(t_max);
+        let pre_ok = matches!(
+            (parse_f64_pl(&self.pre_t1_str), parse_f64_pl(&self.pre_t2_str)),
+            (Some(a), Some(b)) if a.max(b) > lo && a.min(b) < hi
+        );
+        let post_ok = matches!(
+            (parse_f64_pl(&self.post_t1_str), parse_f64_pl(&self.post_t2_str)),
+            (Some(a), Some(b)) if a.max(b) > lo && a.min(b) < hi
+        );
+        if !pre_ok || !post_ok {
+            self.suggest_pre_post_for_range(lo, hi);
+        }
+    }
+
+    fn set_full_analysis_range(&mut self) {
+        if let Some(s) = self.current_sample() {
+            let (mut lo, mut hi) = s.temp_bounds();
+            if let Some(b) = self.current_buffer() {
+                let (blo, bhi) = b.temp_bounds();
+                lo = lo.max(blo);
+                hi = hi.min(bhi);
+            }
+            if hi > lo + 1.0 {
+                self.t_min_str = format!("{lo:.2}");
+                self.t_max_str = format!("{hi:.2}");
+                self.ensure_pre_post_inside_range(lo, hi);
+                self.run_processing_soft(false);
+                self.reset_plots = true;
+            }
         }
     }
 
@@ -373,7 +440,8 @@ impl DscApp {
             post_range: (post1, post2),
             sg_window,
         };
-        let res = process_scan(
+        let mut fallback_reason: Option<String> = None;
+        let res = match process_scan(
             &sample,
             buffer.as_ref(),
             self.sample_signal_unit,
@@ -384,27 +452,30 @@ impl DscApp {
             t_min,
             t_max,
             &cfg,
-        )
-        .or_else(|_| {
-            let fallback = BaselineConfig {
-                method: BaselineMethod::MinimumShift,
-                pre_range: (pre1, pre2),
-                post_range: (post1, post2),
-                sg_window,
-            };
-            process_scan(
-                &sample,
-                buffer.as_ref(),
-                self.sample_signal_unit,
-                mw,
-                vol,
-                conc,
-                rate,
-                t_min,
-                t_max,
-                &fallback,
-            )
-        });
+        ) {
+            Ok(data) => Ok(data),
+            Err(err) => {
+                fallback_reason = Some(err);
+                let fallback = BaselineConfig {
+                    method: BaselineMethod::MinimumShift,
+                    pre_range: (pre1, pre2),
+                    post_range: (post1, post2),
+                    sg_window,
+                };
+                process_scan(
+                    &sample,
+                    buffer.as_ref(),
+                    self.sample_signal_unit,
+                    mw,
+                    vol,
+                    conc,
+                    rate,
+                    t_min,
+                    t_max,
+                    &fallback,
+                )
+            }
+        };
 
         match res {
             Ok(data) => {
@@ -418,9 +489,16 @@ impl DscApp {
                     self.active_tab = ViewTab::Baseline;
                     self.reset_plots = true;
                 }
-                self.status_msg = format!(
-                    "Buffer subtracted & Cp ready ({n} pts) — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol. Pick Pre/Post on tab 2."
-                );
+                if let Some(reason) = fallback_reason {
+                    self.status_msg = format!(
+                        "⚠ Previewing flat baseline ({reason}) — adjust T range / Pre / Post on tab 2."
+                    );
+                } else {
+                    self.status_msg = format!(
+                        "Cp ready ({n} pts, {}) — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol.",
+                        self.baseline_method.label()
+                    );
+                }
             }
             Err(e) => self.error_msg = Some(e),
         }
@@ -684,7 +762,7 @@ impl DscApp {
             return;
         };
         let state = SessionState {
-            version: "2.0.1".into(),
+            version: "2.0.2".into(),
             sample_path: self.sample_path.clone(),
             sample_scan_idx: self.sample_idx,
             buffer_path: self.buffer_path.clone(),
@@ -779,13 +857,27 @@ impl DscApp {
         if let Some(t1) = self.pick_first_t.take() {
             let (lo, hi) = (t1.min(temp_clicked), t1.max(temp_clicked));
             match self.pick_mode {
+                PickMode::AnalysisRange => {
+                    self.t_min_str = format!("{lo:.2}");
+                    self.t_max_str = format!("{hi:.2}");
+                    self.ensure_pre_post_inside_range(lo, hi);
+                    self.pick_mode = PickMode::None;
+                    self.run_processing_soft(false);
+                    self.reset_plots = true;
+                    self.status_msg = format!("Analysis range set: [{lo:.2}, {hi:.2}] °C");
+                }
                 PickMode::Pre => {
                     self.pre_t1_str = format!("{lo:.2}");
                     self.pre_t2_str = format!("{hi:.2}");
                     if self.baseline_method == BaselineMethod::MinimumShift {
                         self.baseline_method = BaselineMethod::SigmoidalProgress;
                     }
-                    self.status_msg = format!("Pre-transition range set: [{lo:.2}, {hi:.2}] °C");
+                    self.pick_mode = PickMode::None;
+                    self.run_processing_soft(false);
+                    // Preserve any explicit warning from run_processing_soft
+                    if !self.status_msg.starts_with('⚠') {
+                        self.status_msg = format!("Pre range updated: [{lo:.2}, {hi:.2}] °C — baseline recalculated.");
+                    }
                 }
                 PickMode::Post => {
                     self.post_t1_str = format!("{lo:.2}");
@@ -793,18 +885,21 @@ impl DscApp {
                     if self.baseline_method == BaselineMethod::MinimumShift {
                         self.baseline_method = BaselineMethod::SigmoidalProgress;
                     }
-                    self.status_msg = format!("Post-transition range set: [{lo:.2}, {hi:.2}] °C");
+                    self.pick_mode = PickMode::None;
+                    self.run_processing_soft(false);
+                    if !self.status_msg.starts_with('⚠') {
+                        self.status_msg = format!("Post range updated: [{lo:.2}, {hi:.2}] °C — baseline recalculated.");
+                    }
                 }
                 PickMode::Exclude => {
                     self.excl_enabled = true;
                     self.excl_t1_str = format!("{lo:.2}");
                     self.excl_t2_str = format!("{hi:.2}");
-                    self.status_msg = format!("Exclusion range set: [{lo:.2}, {hi:.2}] °C");
+                    self.pick_mode = PickMode::None;
+                    self.status_msg = format!("Fit exclusion range set: [{lo:.2}, {hi:.2}] °C (click Fit Model! to apply).");
                 }
                 PickMode::None => {}
             }
-            self.pick_mode = PickMode::None;
-            self.run_processing_soft(false);
         } else {
             self.pick_first_t = Some(temp_clicked);
             self.status_msg = format!("First point: {temp_clicked:.2} °C — click second boundary.");
@@ -814,6 +909,11 @@ impl DscApp {
 
 impl eframe::App for DscApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.pick_mode != PickMode::None && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pick_mode = PickMode::None;
+            self.pick_first_t = None;
+            self.status_msg = "Selection cancelled.".into();
+        }
         if let Some(err) = self.error_msg.clone() {
             egui::Window::new("Error")
                 .collapsible(false)
@@ -846,7 +946,7 @@ impl eframe::App for DscApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.0.1 (Rust Edition)").strong());
+                    ui.label(egui::RichText::new("DSC Toolbox v2.0.2 (Rust Edition)").strong());
                     ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc) & ASCII");
                     ui.label("Models: Two-State, Two-State+ΔCp, 2×/3× Deconvolution, Irreversible, Lumry–Eyring, Zimm–Bragg");
                     ui.add_space(4.0);
@@ -1063,51 +1163,92 @@ impl eframe::App for DscApp {
 
                     ui.separator();
 
-                    // 3. Processing & Baseline
-                    egui::CollapsingHeader::new(egui::RichText::new("3. Range & Baseline").strong())
+                    // 3. Analysis Range & Baseline
+                    egui::CollapsingHeader::new(egui::RichText::new("3. Analysis Range & Baseline").strong())
                         .default_open(true)
                         .show(ui, |ui| {
+                            ui.label(egui::RichText::new("Step A — Analysis range (trim scan ends):").small().weak());
                             ui.horizontal(|ui| {
-                                ui.label("T range [°C]:");
-                                ui.add(egui::TextEdit::singleline(&mut self.t_min_str).desired_width(52.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.t_min_str).desired_width(50.0));
                                 ui.label("–");
-                                ui.add(egui::TextEdit::singleline(&mut self.t_max_str).desired_width(52.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.t_max_str).desired_width(50.0));
+                                ui.label("°C");
+                                let active = self.pick_mode == PickMode::AnalysisRange;
+                                if ui.selectable_label(active, "Pick Range").clicked() {
+                                    if active {
+                                        self.pick_mode = PickMode::None;
+                                        self.pick_first_t = None;
+                                    } else {
+                                        self.pick_mode = PickMode::AnalysisRange;
+                                        self.pick_first_t = None;
+                                        if self.processed.is_none() && !self.sample_scans.is_empty() {
+                                            self.run_processing_soft(false);
+                                        }
+                                        if !matches!(self.active_tab, ViewTab::Raw | ViewTab::Baseline) {
+                                            self.active_tab = ViewTab::Raw;
+                                        }
+                                        self.status_msg = "Pick ANALYSIS RANGE: click 2 points (LMB) on Raw or Cp plot (Esc cancels).".into();
+                                    }
+                                }
+                                if ui.small_button("Full").on_hover_text("Reset analysis range to full overlapping scan").clicked() {
+                                    self.set_full_analysis_range();
+                                }
                             });
-                            egui::ComboBox::from_label("Baseline")
-                                .width(190.0)
+
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("Step B — Baseline:").small().weak());
+                            let prev_bl = self.baseline_method;
+                            egui::ComboBox::from_label("Method")
+                                .width(195.0)
                                 .selected_text(self.baseline_method.label())
                                 .show_ui(ui, |ui| {
                                     for m in BaselineMethod::ALL {
                                         ui.selectable_value(&mut self.baseline_method, m, m.label());
                                     }
                                 });
+                            if self.baseline_method != prev_bl && !self.sample_scans.is_empty() {
+                                self.run_processing_soft(false);
+                            }
+
                             if self.baseline_method != BaselineMethod::MinimumShift {
                                 ui.horizontal(|ui| {
-                                    ui.label("Pre:");
+                                    ui.label(egui::RichText::new("Pre: ").color(egui::Color32::from_rgb(80, 200, 120)));
                                     ui.add(egui::TextEdit::singleline(&mut self.pre_t1_str).desired_width(48.0));
                                     ui.add(egui::TextEdit::singleline(&mut self.pre_t2_str).desired_width(48.0));
-                                    if ui.selectable_label(self.pick_mode == PickMode::Pre, "Pick").clicked() {
-                                        if self.processed.is_none() && !self.sample_scans.is_empty() {
-                                            self.run_processing_soft(false);
+                                    let active = self.pick_mode == PickMode::Pre;
+                                    if ui.selectable_label(active, "Pick Pre").clicked() {
+                                        if active {
+                                            self.pick_mode = PickMode::None;
+                                            self.pick_first_t = None;
+                                        } else {
+                                            if self.processed.is_none() && !self.sample_scans.is_empty() {
+                                                self.run_processing_soft(false);
+                                            }
+                                            self.pick_mode = PickMode::Pre;
+                                            self.pick_first_t = None;
+                                            self.active_tab = ViewTab::Baseline;
+                                            self.status_msg = "Pick PRE: click 2 points (LMB) on tab 2 Cp plot (Esc cancels).".into();
                                         }
-                                        self.pick_mode = PickMode::Pre;
-                                        self.pick_first_t = None;
-                                        self.active_tab = ViewTab::Baseline;
-                                        self.status_msg = "Pick PRE: click 2 points (LMB) on the Cp plot.".into();
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label("Post:");
+                                    ui.label(egui::RichText::new("Post:").color(egui::Color32::from_rgb(230, 120, 120)));
                                     ui.add(egui::TextEdit::singleline(&mut self.post_t1_str).desired_width(48.0));
                                     ui.add(egui::TextEdit::singleline(&mut self.post_t2_str).desired_width(48.0));
-                                    if ui.selectable_label(self.pick_mode == PickMode::Post, "Pick").clicked() {
-                                        if self.processed.is_none() && !self.sample_scans.is_empty() {
-                                            self.run_processing_soft(false);
+                                    let active = self.pick_mode == PickMode::Post;
+                                    if ui.selectable_label(active, "Pick Post").clicked() {
+                                        if active {
+                                            self.pick_mode = PickMode::None;
+                                            self.pick_first_t = None;
+                                        } else {
+                                            if self.processed.is_none() && !self.sample_scans.is_empty() {
+                                                self.run_processing_soft(false);
+                                            }
+                                            self.pick_mode = PickMode::Post;
+                                            self.pick_first_t = None;
+                                            self.active_tab = ViewTab::Baseline;
+                                            self.status_msg = "Pick POST: click 2 points (LMB) on tab 2 Cp plot (Esc cancels).".into();
                                         }
-                                        self.pick_mode = PickMode::Post;
-                                        self.pick_first_t = None;
-                                        self.active_tab = ViewTab::Baseline;
-                                        self.status_msg = "Pick POST: click 2 points (LMB) on the Cp plot.".into();
                                     }
                                 });
                                 if self.baseline_method == BaselineMethod::SigmoidalProgress {
@@ -1117,22 +1258,8 @@ impl eframe::App for DscApp {
                                     });
                                 }
                             }
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.excl_enabled, "Exclude:");
-                                ui.add(egui::TextEdit::singleline(&mut self.excl_t1_str).desired_width(46.0));
-                                ui.add(egui::TextEdit::singleline(&mut self.excl_t2_str).desired_width(46.0));
-                                if ui.selectable_label(self.pick_mode == PickMode::Exclude, "Pick").clicked() {
-                                    if self.processed.is_none() && !self.sample_scans.is_empty() {
-                                        self.run_processing_soft(false);
-                                    }
-                                    self.pick_mode = PickMode::Exclude;
-                                    self.pick_first_t = None;
-                                    self.active_tab = ViewTab::Fit;
-                                    self.status_msg = "Pick EXCLUDE: click 2 points (LMB) on the Peak plot.".into();
-                                }
-                            });
                             if ui
-                                .add_sized([280.0, 26.0], egui::Button::new(egui::RichText::new("Process & Compute Baseline").strong()))
+                                .add_sized([280.0, 26.0], egui::Button::new(egui::RichText::new("Update Baseline").strong()))
                                 .clicked()
                             {
                                 self.run_processing(true);
@@ -1158,6 +1285,32 @@ impl eframe::App for DscApp {
                                 self.reset_model_fields_defaults();
                             }
                             ui.checkbox(&mut self.fast_fit, "Fast fit (≤1000 pts refinement)");
+
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.excl_enabled, "Exclude from fit:")
+                                    .on_hover_text("Optional: ignore a corrupted/clipped region (e.g. high-T instrument drop or bubble spike) during model fitting without altering the baseline.");
+                                ui.add(egui::TextEdit::singleline(&mut self.excl_t1_str).desired_width(44.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.excl_t2_str).desired_width(44.0));
+                                let active = self.pick_mode == PickMode::Exclude;
+                                if ui
+                                    .selectable_label(active, "Pick Excl.")
+                                    .on_hover_text("Click 2 points on tab 3 Peak plot to exclude an artifact range from fitting")
+                                    .clicked()
+                                {
+                                    if active {
+                                        self.pick_mode = PickMode::None;
+                                        self.pick_first_t = None;
+                                    } else {
+                                        if self.processed.is_none() && !self.sample_scans.is_empty() {
+                                            self.run_processing_soft(false);
+                                        }
+                                        self.pick_mode = PickMode::Exclude;
+                                        self.pick_first_t = None;
+                                        self.active_tab = ViewTab::Fit;
+                                        self.status_msg = "Pick EXCLUDE: click 2 points (LMB) on tab 3 Peak plot to ignore in fit (Esc cancels).".into();
+                                    }
+                                }
+                            });
 
                             let pnames = self.model_kind.param_names();
                             if self.p0_strs.len() != pnames.len() {
@@ -1269,11 +1422,39 @@ impl eframe::App for DscApp {
                 ui.separator();
             }
 
+            // Active selection banner (makes picking state unmistakable)
+            if self.pick_mode != PickMode::None {
+                let step = if self.pick_first_t.is_some() { "2/2" } else { "1/2" };
+                let label = match self.pick_mode {
+                    PickMode::AnalysisRange => "ANALYSIS RANGE",
+                    PickMode::Pre => "PRE BASELINE",
+                    PickMode::Post => "POST BASELINE",
+                    PickMode::Exclude => "FIT EXCLUSION RANGE",
+                    PickMode::None => "",
+                };
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 210, 70),
+                        egui::RichText::new(format!(
+                            "▶ Picking {label} (click {step} with LMB on plot — Esc to cancel)"
+                        ))
+                        .strong(),
+                    );
+                    if ui.small_button("Cancel").clicked() {
+                        self.pick_mode = PickMode::None;
+                        self.pick_first_t = None;
+                        self.status_msg = "Selection cancelled.".into();
+                    }
+                });
+                ui.separator();
+            }
+
             let mut clicked_temp: Option<f64> = None;
 
             match self.active_tab {
                 ViewTab::Raw => {
-                    let p = make_dsc_plot("raw_plot", self.reset_plots, true)
+                    let picking_range = self.pick_mode == PickMode::AnalysisRange;
+                    let p = make_dsc_plot("raw_plot", self.reset_plots, !picking_range)
                         .legend(Legend::default())
                         .x_axis_label("Temperature (°C)")
                         .y_axis_label(format!("Signal ({})", self.sample_signal_unit.short()));
@@ -1296,10 +1477,30 @@ impl eframe::App for DscApp {
                             let pts: PlotPoints = downsample_lttb(&pd.temp_sub, &pd.sig_sub, MAX_PLOT_POINTS).into();
                             plot_ui.line(Line::new(pts).name("Sample − Buffer").width(1.8_f32));
                         }
+                        // Highlight current analysis range on Raw tab
+                        if let (Some(t1), Some(t2)) = (parse_f64_pl(&self.t_min_str), parse_f64_pl(&self.t_max_str)) {
+                            let edge = egui::Color32::from_rgba_unmultiplied(100, 180, 255, 180);
+                            plot_ui.vline(VLine::new(t1.min(t2)).color(edge).style(LineStyle::Dashed { length: 4.0 }));
+                            plot_ui.vline(VLine::new(t1.max(t2)).color(edge).style(LineStyle::Dashed { length: 4.0 }));
+                        }
+                        if picking_range {
+                            if let Some(t1) = self.pick_first_t {
+                                plot_ui.vline(
+                                    VLine::new(t1)
+                                        .color(egui::Color32::from_rgb(255, 220, 80))
+                                        .style(LineStyle::Dashed { length: 4.0 }),
+                                );
+                            }
+                            if plot_ui.response().clicked() {
+                                if let Some(pos) = plot_ui.pointer_coordinate() {
+                                    clicked_temp = Some(pos.x);
+                                }
+                            }
+                        }
                     });
                 }
                 ViewTab::Baseline => {
-                    let picking = matches!(self.pick_mode, PickMode::Pre | PickMode::Post);
+                    let picking = matches!(self.pick_mode, PickMode::Pre | PickMode::Post | PickMode::AnalysisRange);
                     let p = make_dsc_plot("baseline_plot", self.reset_plots, !picking)
                         .legend(Legend::default())
                         .x_axis_label("Temperature (°C)")
@@ -1307,6 +1508,36 @@ impl eframe::App for DscApp {
                     p.show(ui, |plot_ui| {
                         handle_right_drag_pan(plot_ui);
                         if let Some(ref pd) = self.processed {
+                            let y_lo = pd.cp_molar.iter().copied().fold(f64::INFINITY, f64::min);
+                            let y_hi = pd.cp_molar.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+                            if self.baseline_method != BaselineMethod::MinimumShift {
+                                if let (Some(a), Some(b)) = (parse_f64_pl(&self.pre_t1_str), parse_f64_pl(&self.pre_t2_str)) {
+                                    draw_temp_band(
+                                        plot_ui,
+                                        a,
+                                        b,
+                                        y_lo,
+                                        y_hi,
+                                        egui::Color32::from_rgba_unmultiplied(80, 200, 120, 35),
+                                        egui::Color32::from_rgba_unmultiplied(80, 200, 120, 200),
+                                        "PRE range",
+                                    );
+                                }
+                                if let (Some(a), Some(b)) = (parse_f64_pl(&self.post_t1_str), parse_f64_pl(&self.post_t2_str)) {
+                                    draw_temp_band(
+                                        plot_ui,
+                                        a,
+                                        b,
+                                        y_lo,
+                                        y_hi,
+                                        egui::Color32::from_rgba_unmultiplied(230, 120, 120, 35),
+                                        egui::Color32::from_rgba_unmultiplied(230, 120, 120, 200),
+                                        "POST range",
+                                    );
+                                }
+                            }
+
                             let cp_pts: PlotPoints =
                                 downsample_lttb(&pd.temp_cp, &pd.cp_molar, MAX_PLOT_POINTS).into();
                             plot_ui.line(Line::new(cp_pts).name("Molar Cp").width(1.6_f32));
@@ -1336,16 +1567,6 @@ impl eframe::App for DscApp {
                                         .style(LineStyle::Dashed { length: 4.0 })
                                         .width(1.0_f32),
                                 );
-                                for s in [&self.pre_t1_str, &self.pre_t2_str] {
-                                    if let Ok(x) = s.trim().parse::<f64>() {
-                                        plot_ui.vline(VLine::new(x).color(egui::Color32::from_rgba_unmultiplied(80, 200, 120, 160)));
-                                    }
-                                }
-                                for s in [&self.post_t1_str, &self.post_t2_str] {
-                                    if let Ok(x) = s.trim().parse::<f64>() {
-                                        plot_ui.vline(VLine::new(x).color(egui::Color32::from_rgba_unmultiplied(230, 120, 120, 160)));
-                                    }
-                                }
                             }
                             if picking {
                                 if let Some(t1) = self.pick_first_t {
@@ -1382,10 +1603,19 @@ impl eframe::App for DscApp {
                                     downsample_lttb(&pd.temp_cp, &pd.cp_excess, MAX_PLOT_POINTS).into();
                                 plot_ui.line(Line::new(obs_pts).name("Cp_ex (obs)").width(1.5_f32));
                                 if self.excl_enabled {
-                                    for s in [&self.excl_t1_str, &self.excl_t2_str] {
-                                        if let Ok(x) = s.trim().parse::<f64>() {
-                                            plot_ui.vline(VLine::new(x).color(egui::Color32::from_rgb(230, 80, 80)));
-                                        }
+                                    let y_lo = pd.cp_excess.iter().copied().fold(f64::INFINITY, f64::min);
+                                    let y_hi = pd.cp_excess.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                                    if let (Some(a), Some(b)) = (parse_f64_pl(&self.excl_t1_str), parse_f64_pl(&self.excl_t2_str)) {
+                                        draw_temp_band(
+                                            plot_ui,
+                                            a,
+                                            b,
+                                            y_lo,
+                                            y_hi,
+                                            egui::Color32::from_rgba_unmultiplied(230, 80, 80, 40),
+                                            egui::Color32::from_rgba_unmultiplied(230, 80, 80, 210),
+                                            "Excluded from fit",
+                                        );
                                     }
                                 }
                                 if picking {
@@ -1683,7 +1913,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.0.1 — Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.0.2 — Calorimetry Analyzer"),
         ..Default::default()
     };
 
