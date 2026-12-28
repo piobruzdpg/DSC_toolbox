@@ -33,12 +33,123 @@ pub struct OverlayCurve {
     pub comment: String,
 }
 
-/// Self-contained pre-analysis DSC project (`.dscproj`, gzipped JSON).
-/// Embeds raw scans, overlay curves, and experimental metadata without requiring
-/// original `.dsc`/`.csc` files on disk or storing analysis results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayTab {
+    pub name: String,
+    pub curves: Vec<OverlayCurve>,
+    #[serde(default)]
+    pub subtract_first: bool,
+}
+
+impl OverlayTab {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            curves: Vec::new(),
+            subtract_first: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectScanRecord {
+    pub id: u64,
+    pub folder: String,
+    pub scan: RawScan,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalysisRecord {
+    pub id: u64,
+    pub name: String,
+    pub sample_scan_id: Option<u64>,
+    pub buffer_scan_id: Option<u64>,
+    pub sample_temp_unit: TempUnit,
+    pub sample_signal_unit: SignalUnit,
+    pub mw_kda: String,
+    pub vol_ml: String,
+    pub conc_mg_ml: String,
+    pub rate_c_min: String,
+    pub num_residues: String,
+    pub q_water: String,
+    pub t_min: String,
+    pub t_max: String,
+    pub baseline_method: BaselineMethod,
+    pub pre_t1: String,
+    pub pre_t2: String,
+    pub post_t1: String,
+    pub post_t2: String,
+    pub sg_window: String,
+    pub excl_enabled: bool,
+    pub excl_t1: String,
+    pub excl_t2: String,
+    pub model_kind: ModelKind,
+    pub fast_fit: bool,
+    #[serde(default)]
+    pub p0_strs: Vec<String>,
+    #[serde(default)]
+    pub lo_strs: Vec<String>,
+    #[serde(default)]
+    pub hi_strs: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+    // Saved thermodynamic & fit outputs
+    #[serde(default)]
+    pub tm_c: Option<f64>,
+    #[serde(default)]
+    pub dh_cal_kj: Option<f64>,
+    #[serde(default)]
+    pub dh_vh_kj: Option<f64>,
+    #[serde(default)]
+    pub cu_ratio: Option<f64>,
+    #[serde(default)]
+    pub delta_cp_kj: Option<f64>,
+    #[serde(default)]
+    pub delta_s_tm_j: Option<f64>,
+    #[serde(default)]
+    pub fit_r_squared: Option<f64>,
+    #[serde(default)]
+    pub fit_rmse: Option<f64>,
+    #[serde(default)]
+    pub fit_chi2: Option<f64>,
+    #[serde(default)]
+    pub fit_iterations: usize,
+    #[serde(default)]
+    pub fit_n_points: usize,
+    #[serde(default)]
+    pub fit_param_names: Vec<String>,
+    #[serde(default)]
+    pub fit_params: Vec<f64>,
+    #[serde(default)]
+    pub fit_std_errors: Vec<Option<f64>>,
+    #[serde(default)]
+    pub temp_cp: Vec<f64>,
+    #[serde(default)]
+    pub cp_excess: Vec<f64>,
+    #[serde(default)]
+    pub fit_curve: Vec<f64>,
+}
+
+/// Self-contained DSC Toolbox project archive (`.dscproj`, gzipped JSON).
+/// Stores the scan library (folders), independent analyses (full config + results + curves),
+/// multi-tab overlays, results table, and active workspace snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DscProjectFile {
     pub version: String,
+    #[serde(default = "default_project_name")]
+    pub project_name: String,
+    #[serde(default)]
+    pub scans: Vec<ProjectScanRecord>,
+    #[serde(default)]
+    pub analyses: Vec<AnalysisRecord>,
+    #[serde(default)]
+    pub active_analysis_id: Option<u64>,
+    #[serde(default)]
+    pub results_table: Vec<SavedResultRow>,
+    #[serde(default)]
+    pub overlay_tabs: Vec<OverlayTab>,
+    #[serde(default)]
+    pub active_overlay_idx: usize,
     pub sample_scans: Vec<RawScan>,
     pub sample_idx: usize,
     pub buffer_scans: Vec<RawScan>,
@@ -53,30 +164,77 @@ pub struct DscProjectFile {
     pub rate_c_min: String,
     pub num_residues: String,
     pub q_water: String,
+    /// Legacy v2.2.0 single-overlay list (migrated to `overlay_tabs[0]` on load).
     #[serde(default)]
     pub overlay_curves: Vec<OverlayCurve>,
 }
 
-fn sanitize_scan_for_json(scan: &mut RawScan) {
-    let finite_or_zero = |v: &mut [f64]| {
-        for x in v.iter_mut() {
-            if !x.is_finite() {
-                *x = 0.0;
-            }
+fn default_project_name() -> String {
+    "Untitled Project".into()
+}
+
+fn finite_opt(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite())
+}
+
+fn finite_vec_or_zero(v: &mut [f64]) {
+    for x in v.iter_mut() {
+        if !x.is_finite() {
+            *x = 0.0;
         }
-    };
+    }
+}
+
+fn sanitize_scan_for_json(scan: &mut RawScan) {
     if scan.pressure_atm.iter().all(|v| !v.is_finite()) {
         scan.pressure_atm.clear();
     } else {
-        finite_or_zero(&mut scan.pressure_atm);
+        finite_vec_or_zero(&mut scan.pressure_atm);
     }
     if scan.time_s.iter().all(|v| !v.is_finite()) {
         scan.time_s.clear();
     } else {
-        finite_or_zero(&mut scan.time_s);
+        finite_vec_or_zero(&mut scan.time_s);
     }
-    finite_or_zero(&mut scan.temp_c);
-    finite_or_zero(&mut scan.signal);
+    finite_vec_or_zero(&mut scan.temp_c);
+    finite_vec_or_zero(&mut scan.signal);
+    scan.rate_c_min = finite_opt(scan.rate_c_min);
+    scan.lower_temp = finite_opt(scan.lower_temp);
+    scan.upper_temp = finite_opt(scan.upper_temp);
+    scan.cell_volume_ul = finite_opt(scan.cell_volume_ul);
+    scan.conc_mg_ml = finite_opt(scan.conc_mg_ml);
+    scan.mol_weight_kda = finite_opt(scan.mol_weight_kda);
+}
+
+fn sanitize_overlay_curve(c: &mut OverlayCurve) {
+    finite_vec_or_zero(&mut c.temp_c);
+    finite_vec_or_zero(&mut c.y);
+    if !c.y_offset.is_finite() {
+        c.y_offset = 0.0;
+    }
+    c.mw_kda = finite_opt(c.mw_kda);
+    c.conc_mg_ml = finite_opt(c.conc_mg_ml);
+    c.cell_volume_ul = finite_opt(c.cell_volume_ul);
+    c.rate_c_min = finite_opt(c.rate_c_min);
+}
+
+fn sanitize_analysis(a: &mut AnalysisRecord) {
+    a.tm_c = finite_opt(a.tm_c);
+    a.dh_cal_kj = finite_opt(a.dh_cal_kj);
+    a.dh_vh_kj = finite_opt(a.dh_vh_kj);
+    a.cu_ratio = finite_opt(a.cu_ratio);
+    a.delta_cp_kj = finite_opt(a.delta_cp_kj);
+    a.delta_s_tm_j = finite_opt(a.delta_s_tm_j);
+    a.fit_r_squared = finite_opt(a.fit_r_squared);
+    a.fit_rmse = finite_opt(a.fit_rmse);
+    a.fit_chi2 = finite_opt(a.fit_chi2);
+    finite_vec_or_zero(&mut a.fit_params);
+    for se in &mut a.fit_std_errors {
+        *se = finite_opt(*se);
+    }
+    finite_vec_or_zero(&mut a.temp_cp);
+    finite_vec_or_zero(&mut a.cp_excess);
+    finite_vec_or_zero(&mut a.fit_curve);
 }
 
 pub fn save_dsc_project(path: &Path, proj: &DscProjectFile) -> Result<(), String> {
@@ -87,20 +245,29 @@ pub fn save_dsc_project(path: &Path, proj: &DscProjectFile) -> Result<(), String
     for s in &mut clean.buffer_scans {
         sanitize_scan_for_json(s);
     }
+    for rec in &mut clean.scans {
+        sanitize_scan_for_json(&mut rec.scan);
+    }
+    for a in &mut clean.analyses {
+        sanitize_analysis(a);
+    }
+    for tab in &mut clean.overlay_tabs {
+        for c in &mut tab.curves {
+            sanitize_overlay_curve(c);
+        }
+    }
     for c in &mut clean.overlay_curves {
-        for x in &mut c.temp_c {
-            if !x.is_finite() {
-                *x = 0.0;
-            }
-        }
-        for y in &mut c.y {
-            if !y.is_finite() {
-                *y = 0.0;
-            }
-        }
-        if !c.y_offset.is_finite() {
-            c.y_offset = 0.0;
-        }
+        sanitize_overlay_curve(c);
+    }
+    for r in &mut clean.results_table {
+        if !r.tm_c.is_finite() { r.tm_c = 0.0; }
+        if !r.dh_cal_kj.is_finite() { r.dh_cal_kj = 0.0; }
+        if !r.dh_vh_kj.is_finite() { r.dh_vh_kj = 0.0; }
+        if !r.cu_ratio.is_finite() { r.cu_ratio = 0.0; }
+        if !r.delta_cp_kj.is_finite() { r.delta_cp_kj = 0.0; }
+        if !r.delta_s_tm_j.is_finite() { r.delta_s_tm_j = 0.0; }
+        if !r.r_squared.is_finite() { r.r_squared = 0.0; }
+        if !r.rmse.is_finite() { r.rmse = 0.0; }
     }
     let f = File::create(path).map_err(|e| e.to_string())?;
     let mut enc = GzEncoder::new(BufWriter::new(f), Compression::fast());
@@ -229,7 +396,7 @@ pub fn save_full_report(
         let f = File::create(format!("{p_str}_Summary.csv")).map_err(|e| e.to_string())?;
         let mut w = BufWriter::new(f);
         writeln!(w, "Key,Value").map_err(|e| e.to_string())?;
-        writeln!(w, "Software,DSC Toolbox 2.2.0").map_err(|e| e.to_string())?;
+        writeln!(w, "Software,DSC Toolbox 2.3.0").map_err(|e| e.to_string())?;
         writeln!(w, "Date,{}", Local::now().format("%Y-%m-%d %H:%M:%S"))
             .map_err(|e| e.to_string())?;
         writeln!(w, "Sample,{}", csv_escape(sample_label)).map_err(|e| e.to_string())?;
@@ -380,7 +547,82 @@ mod tests {
             default_unit: SignalUnit::MicroWatt,
         };
         let proj = DscProjectFile {
-            version: "2.2.0".into(),
+            version: "2.3.0".into(),
+            project_name: "Test Project".into(),
+            scans: vec![ProjectScanRecord {
+                id: 1,
+                folder: "sample.csv".into(),
+                scan: scan.clone(),
+            }],
+            analyses: vec![AnalysisRecord {
+                id: 1,
+                name: "Lysozyme run".into(),
+                sample_scan_id: Some(1),
+                buffer_scan_id: None,
+                sample_temp_unit: TempUnit::Celsius,
+                sample_signal_unit: SignalUnit::MicroWatt,
+                mw_kda: "14.307".into(),
+                vol_ml: "0.299".into(),
+                conc_mg_ml: "2.0".into(),
+                rate_c_min: "1.0".into(),
+                num_residues: "129".into(),
+                q_water: "16.0".into(),
+                t_min: "35.0".into(),
+                t_max: "90.0".into(),
+                baseline_method: BaselineMethod::SigmoidalProgress,
+                pre_t1: "40.0".into(),
+                pre_t2: "50.0".into(),
+                post_t1: "82.0".into(),
+                post_t2: "88.0".into(),
+                sg_window: "51".into(),
+                excl_enabled: false,
+                excl_t1: "80.0".into(),
+                excl_t2: "90.0".into(),
+                model_kind: ModelKind::TwoState,
+                fast_fit: true,
+                p0_strs: vec!["480".into(), "76".into()],
+                lo_strs: vec!["10".into(), "30".into()],
+                hi_strs: vec!["2000".into(), "100".into()],
+                note: "check rescan".into(),
+                tm_c: Some(76.5),
+                dh_cal_kj: Some(495.0),
+                dh_vh_kj: Some(590.0),
+                cu_ratio: Some(1.19),
+                delta_cp_kj: Some(42.0),
+                delta_s_tm_j: Some(1400.0),
+                fit_r_squared: Some(f64::NAN),
+                fit_rmse: Some(f64::INFINITY),
+                fit_chi2: None,
+                fit_iterations: 12,
+                fit_n_points: 500,
+                fit_param_names: vec!["ΔH".into(), "Tm".into()],
+                fit_params: vec![500.0, 76.5],
+                fit_std_errors: vec![Some(1.2), Some(f64::NAN)],
+                temp_cp: vec![40.0, 76.5, 90.0],
+                cp_excess: vec![0.0, 80_000.0, 0.0],
+                fit_curve: vec![0.0, 79_000.0, 0.0],
+            }],
+            active_analysis_id: Some(1),
+            results_table: Vec::new(),
+            overlay_tabs: vec![OverlayTab {
+                name: "Buffers".into(),
+                curves: vec![OverlayCurve {
+                    name: "Buffer 1".into(),
+                    y_unit_label: "µW".into(),
+                    temp_c: vec![20.0, 50.0],
+                    y: vec![0.0, 0.1],
+                    visible: true,
+                    y_offset: 0.5,
+                    color_idx: 0,
+                    mw_kda: None,
+                    conc_mg_ml: None,
+                    cell_volume_ul: Some(299.0),
+                    rate_c_min: Some(1.0),
+                    comment: String::new(),
+                }],
+                subtract_first: true,
+            }],
+            active_overlay_idx: 0,
             sample_scans: vec![scan],
             sample_idx: 0,
             buffer_scans: Vec::new(),
@@ -395,30 +637,24 @@ mod tests {
             rate_c_min: "1.0".into(),
             num_residues: "129".into(),
             q_water: "16.0".into(),
-            overlay_curves: vec![OverlayCurve {
-                name: "Buffer 1".into(),
-                y_unit_label: "µW".into(),
-                temp_c: vec![20.0, 50.0],
-                y: vec![0.0, 0.1],
-                visible: true,
-                y_offset: 0.5,
-                color_idx: 0,
-                mw_kda: None,
-                conc_mg_ml: None,
-                cell_volume_ul: Some(299.0),
-                rate_c_min: Some(1.0),
-                comment: String::new(),
-            }],
+            overlay_curves: Vec::new(),
         };
         let tmp = std::env::temp_dir().join("dsc_toolbox_roundtrip_test.dscproj");
         save_dsc_project(&tmp, &proj).expect("save .dscproj");
         let loaded = load_dsc_project(&tmp).expect("load .dscproj");
         let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.project_name, "Test Project");
+        assert_eq!(loaded.scans.len(), 1);
+        assert_eq!(loaded.analyses.len(), 1);
+        assert_eq!(loaded.analyses[0].fit_r_squared, None);
+        assert_eq!(loaded.analyses[0].fit_rmse, None);
+        assert_eq!(loaded.analyses[0].fit_std_errors, vec![Some(1.2), None]);
         assert_eq!(loaded.sample_scans.len(), 1);
         assert!(loaded.sample_scans[0].pressure_atm.is_empty());
         assert!(loaded.sample_scans[0].time_s.is_empty());
-        assert_eq!(loaded.overlay_curves.len(), 1);
-        assert_eq!(loaded.overlay_curves[0].cell_volume_ul, Some(299.0));
-        assert!((loaded.overlay_curves[0].y_offset - 0.5).abs() < 1e-12);
+        assert_eq!(loaded.overlay_tabs.len(), 1);
+        assert!(loaded.overlay_tabs[0].subtract_first);
+        assert_eq!(loaded.overlay_tabs[0].curves[0].cell_volume_ul, Some(299.0));
+        assert!((loaded.overlay_tabs[0].curves[0].y_offset - 0.5).abs() < 1e-12);
     }
 }

@@ -38,9 +38,9 @@ All models feature **draggable `p0` controls (`DragValue`)**, **live `p0` previe
 ### Comparison & Export
 - **Results Table** tab for accumulating and comparing multiple scans (e.g., scan 1 vs. rescan, cosolute concentration series)
 - CSV export: `*_Summary.csv`, `*_Curves.csv` (molar $C_p$, baseline, excess $C_p$, model fit, residuals, deconvolution components, $\Delta G(T)$), results table CSV, and overlay CSV
-- Multi-curve **Overlay** tab for comparing selected sample scans, buffer scans, rescans, and `.csc` scans (with per-curve Y offset, auto-stacking, and subtract-first difference view)
+- Multi-tab **Overlay** comparison (`+ All samples`, `+ All buffers`, `Heat only`, `+ Cp_ex`, `+ Fit`, per-curve Y offset, auto-stacking, `Subtract 1st` difference view, CSV export)
 - 19 denaturation models including `Two-State`, `Scaled (Aw)`, `ΔCp`, `2×`/`3× Deconvolution`, `Three-State Sequential (N <=> I <=> U)`, `Dimer Dissociation (N₂ <=> 2U)`, `Irreversible`, `Two-Step Irreversible (N -> I -> D)`, `Lumry–Eyring`, and `Zimm–Bragg`
-- Lightweight `.json` session save/load and self-contained `.dscproj` project archives (raw pre-analysis curves, overlay curves, and experimental metadata, gzip-compressed)
+- Separate **Project Explorer** window with data folders, independent saved analyses (full settings, notes, thermodynamic outputs, and cached curves), `.csc` import into the project library, and self-contained gzipped `.dscproj` archives
 - Dark / Light theme toggle
 
 ---
@@ -49,8 +49,8 @@ All models feature **draggable `p0` controls (`DragValue`)**, **live `p0` previe
 
 ### Precompiled macOS Apps (Releases)
 Download the matching archive from [Releases](https://github.com/piobruzdpg/DSC_toolbox/releases):
-- **Apple Silicon (M1–M4):** `DSC_Toolbox_2.2.0_macOS_AppleSilicon_arm64.zip`
-- **Intel Mac:** `DSC_Toolbox_2.2.0_macOS_Intel_x86_64.zip`
+- **Apple Silicon (M1–M4):** `DSC_Toolbox_2.3.0_macOS_AppleSilicon_arm64.zip`
+- **Intel Mac:** `DSC_Toolbox_2.3.0_macOS_Intel_x86_64.zip`
 
 Because the apps are ad-hoc signed rather than notarized, if macOS Gatekeeper blocks the first launch run:
 ```bash
