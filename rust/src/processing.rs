@@ -16,7 +16,7 @@ impl BaselineMethod {
     pub fn label(self) -> &'static str {
         match self {
             BaselineMethod::MinimumShift => "Minimum shift (Y − min)",
-            BaselineMethod::Linear => "Linear (pre → post)",
+            BaselineMethod::Linear => "Linear (pre -> post)",
             BaselineMethod::SigmoidalProgress => "Sigmoidal progress (ΔCp)",
         }
     }

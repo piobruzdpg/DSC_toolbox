@@ -93,9 +93,9 @@ pub struct RawScan {
 impl RawScan {
     pub fn direction_str(&self) -> &'static str {
         if self.is_heating {
-            "↑ Heat"
+            "[Heat]"
         } else {
-            "↓ Cool"
+            "[Cool]"
         }
     }
 

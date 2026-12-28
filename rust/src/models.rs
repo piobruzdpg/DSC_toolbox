@@ -25,17 +25,17 @@ pub enum ModelKind {
 impl ModelKind {
     pub fn label(self) -> &'static str {
         match self {
-            ModelKind::TwoState => "Two-State Equilibrium (N ⇌ U)",
-            ModelKind::TwoStateScaled => "Two-State Scaled (Aw, N ⇌ U)",
-            ModelKind::TwoStateDeltaCp => "Two-State with ΔCp (N ⇌ U, ΔCp)",
+            ModelKind::TwoState => "Two-State Equilibrium (N <=> U)",
+            ModelKind::TwoStateScaled => "Two-State Scaled (Aw, N <=> U)",
+            ModelKind::TwoStateDeltaCp => "Two-State with ΔCp (N <=> U, ΔCp)",
             ModelKind::TwoStateScaledDeltaCp => "Two-State Scaled + ΔCp (Aw, ΔCp)",
             ModelKind::MultiTwoState2 => "Deconvolution: 2 × Two-State",
             ModelKind::MultiTwoStateScaled2 => "Deconvolution: 2 × Two-State Scaled (Aw)",
             ModelKind::MultiTwoState3 => "Deconvolution: 3 × Two-State",
-            ModelKind::Irreversible => "Irreversible Kinetic (N → D)",
-            ModelKind::IrreversibleScaled => "Irreversible Scaled (Aw, N → D)",
-            ModelKind::LumryEyring => "Lumry–Eyring (N ⇌ U → D)",
-            ModelKind::LumryEyringScaled => "Lumry–Eyring Scaled (Aw, N ⇌ U → D)",
+            ModelKind::Irreversible => "Irreversible Kinetic (N -> D)",
+            ModelKind::IrreversibleScaled => "Irreversible Scaled (Aw, N -> D)",
+            ModelKind::LumryEyring => "Lumry–Eyring (N <=> U -> D)",
+            ModelKind::LumryEyringScaled => "Lumry–Eyring Scaled (Aw, N <=> U -> D)",
             ModelKind::ZimmBragg => "Zimm–Bragg (in water)",
             ModelKind::ZimmBraggScaled => "Zimm–Bragg Scaled (Aw, in water)",
         }

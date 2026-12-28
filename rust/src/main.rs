@@ -98,6 +98,49 @@ fn handle_right_drag_pan(plot_ui: &mut egui_plot::PlotUi) {
     }
 }
 
+fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
+    let mut visuals = if dark_mode {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    if dark_mode {
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(54, 61, 71);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(54, 61, 71);
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(86, 96, 112));
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(68, 78, 92);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(68, 78, 92);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(125, 140, 160));
+        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(82, 95, 112);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(82, 95, 112);
+    } else {
+        // Stronger button contrast in light mode so controls stand out cleanly from panel background
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(212, 220, 229);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(212, 220, 229);
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(148, 163, 180));
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(192, 204, 217);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(192, 204, 217);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(112, 130, 150));
+        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(172, 188, 205);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(172, 188, 205);
+    }
+    ctx.set_visuals(visuals);
+}
+
+fn pick_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let mut btn = egui::Button::new(label);
+    if active {
+        btn = btn
+            .fill(egui::Color32::from_rgb(217, 155, 38))
+            .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 220, 120)));
+    }
+    ui.add(btn)
+}
+
 fn param_drag_speed(name: &str) -> f64 {
     if name.starts_with("Aw") {
         0.005
@@ -786,7 +829,7 @@ impl DscApp {
             return;
         };
         let state = SessionState {
-            version: "2.0.4".into(),
+            version: "2.0.5".into(),
             sample_path: self.sample_path.clone(),
             sample_scan_idx: self.sample_idx,
             buffer_path: self.buffer_path.clone(),
@@ -970,7 +1013,7 @@ impl eframe::App for DscApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.0.4 (Rust Edition)").strong());
+                    ui.label(egui::RichText::new("DSC Toolbox v2.0.5 (Rust Edition)").strong());
                     ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc) & ASCII");
                     ui.label("Models: Two-State, Two-State+ΔCp, 2×/3× Deconvolution, Irreversible, Lumry–Eyring, Zimm–Bragg");
                     ui.add_space(4.0);
@@ -991,11 +1034,7 @@ impl eframe::App for DscApp {
                     let lbl = if self.dark_mode { "Light" } else { "Dark" };
                     if ui.small_button(lbl).clicked() {
                         self.dark_mode = !self.dark_mode;
-                        ctx.set_visuals(if self.dark_mode {
-                            egui::Visuals::dark()
-                        } else {
-                            egui::Visuals::light()
-                        });
+                        apply_theme(ctx, self.dark_mode);
                     }
                     if ui.small_button("About").clicked() {
                         self.show_about = true;
@@ -1198,7 +1237,7 @@ impl eframe::App for DscApp {
                                 ui.add(egui::TextEdit::singleline(&mut self.t_max_str).desired_width(50.0));
                                 ui.label("°C");
                                 let active = self.pick_mode == PickMode::AnalysisRange;
-                                if ui.selectable_label(active, "Pick Range").clicked() {
+                                if pick_button(ui, active, "Pick Range").clicked() {
                                     if active {
                                         self.pick_mode = PickMode::None;
                                         self.pick_first_t = None;
@@ -1240,7 +1279,7 @@ impl eframe::App for DscApp {
                                     ui.add(egui::TextEdit::singleline(&mut self.pre_t1_str).desired_width(48.0));
                                     ui.add(egui::TextEdit::singleline(&mut self.pre_t2_str).desired_width(48.0));
                                     let active = self.pick_mode == PickMode::Pre;
-                                    if ui.selectable_label(active, "Pick Pre").clicked() {
+                                    if pick_button(ui, active, "Pick Pre").clicked() {
                                         if active {
                                             self.pick_mode = PickMode::None;
                                             self.pick_first_t = None;
@@ -1260,7 +1299,7 @@ impl eframe::App for DscApp {
                                     ui.add(egui::TextEdit::singleline(&mut self.post_t1_str).desired_width(48.0));
                                     ui.add(egui::TextEdit::singleline(&mut self.post_t2_str).desired_width(48.0));
                                     let active = self.pick_mode == PickMode::Post;
-                                    if ui.selectable_label(active, "Pick Post").clicked() {
+                                    if pick_button(ui, active, "Pick Post").clicked() {
                                         if active {
                                             self.pick_mode = PickMode::None;
                                             self.pick_first_t = None;
@@ -1320,8 +1359,7 @@ impl eframe::App for DscApp {
                                 ui.add(egui::TextEdit::singleline(&mut self.excl_t1_str).desired_width(44.0));
                                 ui.add(egui::TextEdit::singleline(&mut self.excl_t2_str).desired_width(44.0));
                                 let active = self.pick_mode == PickMode::Exclude;
-                                if ui
-                                    .selectable_label(active, "Pick Excl.")
+                                if pick_button(ui, active, "Pick Excl.")
                                     .on_hover_text("Click 2 points on tab 3 Peak plot to exclude an artifact range from fitting")
                                     .clicked()
                                 {
@@ -1386,7 +1424,7 @@ impl eframe::App for DscApp {
                                 if ui
                                     .add_enabled(
                                         self.fit_result.is_some(),
-                                        egui::Button::new("Fit → p0"),
+                                        egui::Button::new("Fit -> p0"),
                                     )
                                     .on_hover_text("Copy the latest fitted parameters into p0 for fine manual tuning")
                                     .clicked()
@@ -2015,13 +2053,16 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.0.4 — Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.0.5 — Calorimetry Analyzer"),
         ..Default::default()
     };
 
     eframe::run_native(
         "DSC Toolbox 2.0",
         options,
-        Box::new(|_cc| Ok(Box::new(DscApp::default()))),
+        Box::new(|cc| {
+            apply_theme(&cc.egui_ctx, true);
+            Ok(Box::new(DscApp::default()))
+        }),
     )
 }
