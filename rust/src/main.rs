@@ -1611,7 +1611,7 @@ impl DscApp {
             return;
         };
         let proj = DscProjectFile {
-            version: "2.4.1".into(),
+            version: "2.4.2".into(),
             project_name: self.project_name.clone(),
             scans: self.project_scans.clone(),
             analyses: self.project_analyses.clone(),
@@ -1784,12 +1784,12 @@ impl eframe::App for DscApp {
                 });
         }
         if self.show_about {
-            egui::Window::new(tr(lang, "About DSC Toolbox 2.4.1", "O programie DSC Toolbox 2.4.1"))
+            egui::Window::new(tr(lang, "About DSC Toolbox 2.4.2", "O programie DSC Toolbox 2.4.2"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.4.1 (Rust Edition)").strong());
+                    ui.label(egui::RichText::new("DSC Toolbox v2.4.2 (Rust Edition)").strong());
                     ui.label(tr(
                         lang,
                         "Native reader for TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), .dscproj & ASCII",
@@ -1849,7 +1849,7 @@ impl eframe::App for DscApp {
             .min_width(280.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("DSC Toolbox 2.4.1");
+                    ui.heading("DSC Toolbox 2.4.2");
                     ui.separator();
 
                     // 1. Data Loading
@@ -3895,6 +3895,14 @@ fn run_verify_cli(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn load_app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 3 && args[1] == "--verify-dir" {
@@ -3910,12 +3918,13 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.4.1 — Analizator kalorymetrii DSC / Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.4.2 — Analizator kalorymetrii DSC / Calorimetry Analyzer")
+            .with_icon(load_app_icon()),
         ..Default::default()
     };
 
     eframe::run_native(
-        "DSC Toolbox 2.4.1",
+        "DSC Toolbox 2.4.2",
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, true);

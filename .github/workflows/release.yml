@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing or new GitHub release tag to upload binaries to (e.g. v2.4.1)'
+        description: 'Existing or new GitHub release tag to upload binaries to (e.g. v2.4.2)'
         required: true
         type: string
 
@@ -118,9 +118,10 @@ jobs:
         shell: bash
         run: |
           APP="dist/DSC_Toolbox.app"
-          mkdir -p "$APP/Contents/MacOS"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp "rust/target/${{ matrix.target }}/release/dsc_toolbox" "$APP/Contents/MacOS/DSC_Toolbox"
           chmod +x "$APP/Contents/MacOS/DSC_Toolbox"
+          cp "rust/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
           cat > "$APP/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -132,6 +133,7 @@ jobs:
             <key>CFBundleVersion</key><string>${{ steps.meta.outputs.version }}</string>
             <key>CFBundleShortVersionString</key><string>${{ steps.meta.outputs.version }}</string>
             <key>CFBundleExecutable</key><string>DSC_Toolbox</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
@@ -155,8 +157,9 @@ jobs:
         run: |
           mkdir -p dist
           cp "rust/target/${{ matrix.target }}/release/dsc_toolbox" "dist/DSC_Toolbox"
+          cp "rust/assets/icon_256.png" "dist/DSC_Toolbox.png"
           chmod +x "dist/DSC_Toolbox"
-          tar -czf "${{ steps.meta.outputs.filename }}" -C dist DSC_Toolbox
+          tar -czf "${{ steps.meta.outputs.filename }}" -C dist DSC_Toolbox DSC_Toolbox.png
 
       - name: Upload asset to GitHub Release
         shell: bash

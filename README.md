@@ -1,64 +1,73 @@
-# DSC Toolbox 2.0
+# DSC Toolbox
+
+[![Latest Release](https://img.shields.io/github/v/release/piobruzdpg/DSC_toolbox?label=Download%20Latest&color=2ea043)](https://github.com/piobruzdpg/DSC_toolbox/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-blue)](https://github.com/piobruzdpg/DSC_toolbox/releases/latest)
+
+## Downloads (Latest Release: `v2.4.2`)
+
+**[-> Open Releases Page](https://github.com/piobruzdpg/DSC_toolbox/releases/latest)**
+
+| Platform | Direct Download | Notes |
+|---|---|---|
+| **macOS Apple Silicon (M1–M4+)** | [DSC_Toolbox_2.4.2_macOS_AppleSilicon_arm64.zip](https://github.com/piobruzdpg/DSC_toolbox/releases/download/v2.4.2/DSC_Toolbox_2.4.2_macOS_AppleSilicon_arm64.zip) | Ad-hoc signed `.app` (`xattr -cr` if blocked) |
+| **macOS Intel (`x86_64`)** | [DSC_Toolbox_2.4.2_macOS_Intel_x86_64.zip](https://github.com/piobruzdpg/DSC_toolbox/releases/download/v2.4.2/DSC_Toolbox_2.4.2_macOS_Intel_x86_64.zip) | Ad-hoc signed `.app` (`xattr -cr` if blocked) |
+| **Windows (`x86_64`)** | [DSC_Toolbox_2.4.2_Windows_x86_64.zip](https://github.com/piobruzdpg/DSC_toolbox/releases/download/v2.4.2/DSC_Toolbox_2.4.2_Windows_x86_64.zip) | Single `.exe`, no console window |
+| **Linux (`x86_64`)** | [DSC_Toolbox_2.4.2_Linux_x86_64.tar.gz](https://github.com/piobruzdpg/DSC_toolbox/releases/download/v2.4.2/DSC_Toolbox_2.4.2_Linux_x86_64.tar.gz) | Built on Ubuntu 22.04 (`libgtk-3-0`, OpenGL) |
+
+> **First launch tip:**  
+> - **macOS:** If Gatekeeper blocks an unsigned app, run `xattr -cr /path/to/DSC_Toolbox.app`.  
+> - **Windows:** If SmartScreen warns about an unrecognized app, click *More info -> Run anyway*.  
+> - **Linux:** Extract with `tar -xzf DSC_Toolbox_2.4.2_Linux_x86_64.tar.gz` and run `./DSC_Toolbox`.
+
+---
 
 Lightweight, native **Differential Scanning Calorimetry (DSC)** analysis tool for protein thermal denaturation thermodynamics — built in **Rust** (`eframe`/`egui_plot` + `nalgebra` + `flate2`) as a fast, modern replacement for the legacy CSC / TA Instruments NanoAnalyze workflow.
 
-- **~6–8 MB native binary** (vs. ~1.5 GB NanoAnalyze), launches in < 0.2 s
-- **Direct native `.dsc` file import** (no NanoAnalyze, Windows, or .NET required!)
+- **~3 MB zipped / ~7 MB binary** (vs. ~1.5 GB NanoAnalyze), launches in < 0.2 s
+- **Direct native `.dsc` and `.csc` file import** (no NanoAnalyze, Windows, or .NET required)
+- **Full PL / EN interface** (Polish by default, instant switch in the bottom status bar)
 - **Smooth on large scans (50 000–100 000+ pts)** using LTTB downsampling for 60 FPS plotting and two-stage bounded Levenberg–Marquardt fitting
 
 ---
 
 ## Features
 
-### Native File Import
-- **TA Instruments / CSC Nano DSC (`.dsc`)**: directly decodes `gzip`-compressed `.NET BinaryFormatter (MS-NRBF)` streams (`CSC.DSCRun3Data`), listing every heating/cooling scan together with metadata (`_Rate`, `_LowerTemp`, `_UpperTemp`, `cellVolume`, `concentration`, `molWeight`, `_Pressure`, `_Time`, `_Comments`). Verified against **291 real `.dsc` files (2014–2022)** spanning up to 20 scans and 96 000+ points per file.
-- **CSV / TXT / TSV**: automatic delimiter detection (`;`, tab, `,`, whitespace, Polish decimal comma), selectable temperature (`°C` / `K`) and signal units (`nW`, `µW`, `mW`, or already-converted molar `J/(mol·K)`).
-- **TA Instruments / CSC NanoAnalyze (`.csc`)**: directly decodes `gzip`-compressed `System.Data.DataSet` (`MS-NRBF`) project files into a dedicated **`CSC Project Explorer`** floating window (folders, all scans, saved `Tm`/`ΔH`/`ΔS`, `Pre`/`Post` ranges, `MW`/`Conc`/`Vol`, one-click load as Sample or Buffer, bulk import of saved results into the Results Table, and save to lightweight `.json` session). Verified on `tau-ubi-0.05.csc` (14 ms) and `pepk.csc` (22 MB, 34 ms).
+### Native File Import & Project Management
+- **TA Instruments / CSC Nano DSC (`.dsc`)**: directly decodes `gzip`-compressed `.NET BinaryFormatter (MS-NRBF)` streams (`CSC.DSCRun3Data`), listing every heating/cooling scan together with metadata (`_Rate`, `_LowerTemp`, `_UpperTemp`, `cellVolume`, `concentration`, `molWeight`, `_Pressure`, `_Time`, `_Comments`). Verified against **291 real `.dsc` files (2014–2022)**.
+- **TA Instruments / CSC NanoAnalyze (`.csc`)**: imports `System.Data.DataSet` (`MS-NRBF`) projects including fallback metadata parsing from embedded `DSCConverterSettings` blobs (>64 KB supported while skipping multi-MB `Baseline` blobs).
+- **CSV / TXT / TSV**: automatic delimiter detection (`;`, tab, `,`, whitespace, Polish decimal comma), selectable temperature (`°C` / `K`) and signal units (`nW`, `µW`, `mW`, or molar `J/(mol·K)`).
+- **Missing-metadata warnings**: warns when `MW` or `Conc.` is absent instead of silently reusing previous values, and offers filename concentration hints (`2mgml`, `4mgmL`, etc.).
+- **Project Explorer & `.dscproj` archives**: separate floating window with data folders, deduplicated scan library, independent saved analyses (settings, notes, thermodynamic & fit outputs, cached curves), and gzip-compressed self-contained `.dscproj` files.
 
 ### Processing & Model-Independent Thermodynamics
-- Buffer subtraction (linearly interpolated onto the sample temperature axis) **or** direct subtraction of another scan from the same `.dsc` file (e.g., lysozyme rescan)
-- Explicit signal-unit handling (`µW` default for Nano DSC `.dsc` raw heat flow)
-- Baselines: **Minimum shift**, **Linear (`pre → post`)**, and **Iterative Sigmoidal Progress** (preserving the true sign of $\Delta C_p = C_{p,\text{D}}(T_m) - C_{p,\text{N}}(T_m)$)
-- Interactive two-click range picking (`Pre`, `Post`, and artifact `Exclude` region for clipped high-temperature tails) with **LMB box zoom**, **RMB pan**, and **double-click / Reset Zoom**
-- Clear step-by-step button **`Subtract Buffer & Plot Cp`** (auto-updates when loading a buffer or changing scans)
-- Exact thermodynamic summary: $T_m$, $\Delta H_{\text{cal}}$, $\Delta H_{\text{vH}} = 4 R T_m^2 C_{p,\max} / \Delta H_{\text{cal}}$, cooperativity unit $\text{CU} = \Delta H_{\text{vH}} / \Delta H_{\text{cal}}$, signed $\Delta C_p$, $\Delta S(T_m)$, and **Gibbs–Helmholtz $\Delta G(T)$** curve with cold denaturation temperature estimate $T_{\text{cold}}$
+- Buffer subtraction (linearly interpolated) or direct subtraction of another scan from the same `.dsc` file (e.g., lysozyme rescan)
+- Optional **PSV `[mL/g]`** partial specific volume correction (displaced-water offset on absolute molar `Cp`)
+- Baselines: **Minimum shift**, **Linear (`pre -> post`)**, and **Iterative Sigmoidal Progress** (preserving signed $\Delta C_p$)
+- Interactive two-click range picking (`Analysis Range`, `Pre`, `Post`, and fit `Exclude`) with **LMB box zoom**, **RMB pan**, and **double-click / Reset Zoom**
+- Plots displayed in **`kJ/(mol·K)`** with top-left legends and non-overlapping Y-axis margins
+- Summary: $T_m$, $\Delta H_{\text{cal}}$, $\Delta H_{\text{vH}}$, $\text{CU} = \Delta H_{\text{vH}} / \Delta H_{\text{cal}}$, signed $\Delta C_p$, $\Delta S(T_m)$, and **Gibbs–Helmholtz $\Delta G(T)$** with cold denaturation estimate $T_{\text{cold}}$
 
-### Denaturation Models (with Standard Errors, $R^2$, RMSE, $\chi^2_{\text{red}}$)
-1. **Two-State Equilibrium** ($N \rightleftharpoons U$)
-2. **Two-State Scaled ($A_w$)** — adds concentration/active-fraction scaling factor $A_w$ matching TA NanoAnalyze
-3. **Two-State with $\Delta C_p$** ($N \rightleftharpoons U$, temperature-dependent $\Delta H(T)$ and $\Delta G(T)$)
-4. **Two-State Scaled + $\Delta C_p$** ($A_w$, $\Delta H_0$, $T_m$, $\Delta C_p$)
-5. **Deconvolution: $2 \times$ Two-State**, **$2 \times$ Two-State Scaled ($A_w$)**, and **$3 \times$ Two-State** (smart peak/shoulder detection + individual component curves — ideal for multi-domain proteins and lysozyme rescans)
-6. **Irreversible Kinetic** ($N \to D$) & **Irreversible Scaled ($A_w$)**
-7. **Lumry–Eyring** ($N \rightleftharpoons U \to D$) & **Lumry–Eyring Scaled ($A_w$)**
-8. **Zimm–Bragg (in water)** (per residue $\times N$, $q = 16$) & **Zimm–Bragg Scaled ($A_w$)**
+### 19 Denaturation Models (with SE, $R^2$, RMSE, $\chi^2_{\text{red}}$)
+- **Two-State** (`N <=> U`), **Scaled (`Aw`)**, **`+ ΔCp`**, **`Scaled + ΔCp`**
+- **Deconvolution:** `2 ×` and `3 ×` Two-State (unscaled & scaled `Aw`) with smart peak/shoulder detection
+- **Three-State Sequential** (`N <=> I <=> U`) & **Scaled (`Aw`)** (Freire–Biltonen partition function)
+- **Dimer Dissociation** (`N₂ <=> 2U`) & **Scaled (`Aw`)** (Takahashi–Sturtevant equilibrium)
+- **Irreversible Kinetic** (`N -> D`) & **Scaled (`Aw`)**
+- **Two-Step Irreversible** (`N -> I -> D`) (Lyubarev–Kurganov exponential integrator)
+- **Lumry–Eyring** (`N <=> U -> D`) & **Scaled (`Aw`)**
+- **Zimm–Bragg (in water)** & **Scaled (`Aw`)**
 
-All models feature **draggable `p0` controls (`DragValue`)**, **live `p0` preview** (including multi-peak starting components), and **`Fit → p0`** for effortless manual seeding before fitting.
+All models include **draggable `p0` controls**, **live `p0` preview** with multi-peak/step components, and **`Fit -> p0`**.
 
 ### Comparison & Export
-- **Results Table** tab for accumulating and comparing multiple scans (e.g., scan 1 vs. rescan, cosolute concentration series)
-- CSV export: `*_Summary.csv`, `*_Curves.csv` (molar $C_p$, baseline, excess $C_p$, model fit, residuals, deconvolution components, $\Delta G(T)$), results table CSV, and overlay CSV
-- Multi-tab **Overlay / Porównanie** (`+ All samples`, `+ All buffers`, `Heat only`, `+ Cp_ex`, `+ Fit`, per-curve Y offset, auto-stacking, `Subtract 1st` difference view, CSV export)
-- 19 denaturation models including `Two-State`, `Scaled (Aw)`, `ΔCp`, `2×`/`3× Deconvolution`, `Three-State Sequential (N <=> I <=> U)`, `Dimer Dissociation (N₂ <=> 2U)`, `Irreversible`, `Two-Step Irreversible (N -> I -> D)`, `Lumry–Eyring`, and `Zimm–Bragg`
-- Full **PL / EN** interface (Polish by default, instant switch in the bottom status bar)
-- Separate **Project Explorer** window with data folders, independent saved analyses (full settings, notes, thermodynamic outputs, and cached curves), `.csc` import into the project library, and self-contained gzipped `.dscproj` archives
+- Multi-tab **Comparison (`Porównanie` / `Overlay`)** with `+ All samples`, `+ All buffers`, `Heat only`, `+ Cp_ex`, `+ Fit`, per-curve Y offset, `Auto-stack`, `Subtract 1st` difference view, and tidy CSV export
+- **Results Table** + CSV export (`*_Summary.csv`, `*_Curves.csv`, results table CSV)
 - Dark / Light theme toggle
 
 ---
 
-## Quick Start
+## Build from Source (Rust)
 
-### Precompiled macOS Apps (Releases)
-Download the matching archive from [Releases](https://github.com/piobruzdpg/DSC_toolbox/releases):
-- **Apple Silicon (M1–M4):** `DSC_Toolbox_2.4.1_macOS_AppleSilicon_arm64.zip`
-- **Intel Mac:** `DSC_Toolbox_2.4.1_macOS_Intel_x86_64.zip`
-
-Because the apps are ad-hoc signed rather than notarized, if macOS Gatekeeper blocks the first launch run:
-```bash
-xattr -cr /path/to/DSC_Toolbox.app
-```
-
-### Build & Run from Source (Rust)
 ```bash
 cd rust
 cargo test
@@ -71,8 +80,7 @@ To batch-verify a directory of `.dsc` files from the command line:
 ./target/release/dsc_toolbox --verify-dir /path/to/dsc_folder
 ```
 
-### Legacy Python Scripts
-The original prototype scripts (`analyzer_gui.py`, `data_generator_gui.py`, `dsc_experiment.py`, `dsc_models.py`) are preserved in the repository root for reference.
+*(Earlier prototype Python scripts remain available in git history up to tag `v2.4.1`.)*
 
 ---
 
