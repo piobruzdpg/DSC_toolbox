@@ -19,7 +19,8 @@ Lightweight, native **Differential Scanning Calorimetry (DSC)** analysis tool fo
 - Buffer subtraction (linearly interpolated onto the sample temperature axis) **or** direct subtraction of another scan from the same `.dsc` file (e.g., lysozyme rescan)
 - Explicit signal-unit handling (`µW` default for Nano DSC `.dsc` raw heat flow)
 - Baselines: **Minimum shift**, **Linear (`pre → post`)**, and **Iterative Sigmoidal Progress** (preserving the true sign of $\Delta C_p = C_{p,\text{D}}(T_m) - C_{p,\text{N}}(T_m)$)
-- Interactive two-click range picking (`Pre`, `Post`, and artifact `Exclude` region for clipped high-temperature tails)
+- Interactive two-click range picking (`Pre`, `Post`, and artifact `Exclude` region for clipped high-temperature tails) with **LMB box zoom**, **RMB pan**, and **double-click / Reset Zoom**
+- Clear step-by-step button **`Subtract Buffer & Plot Cp`** (auto-updates when loading a buffer or changing scans)
 - Exact thermodynamic summary: $T_m$, $\Delta H_{\text{cal}}$, $\Delta H_{\text{vH}} = 4 R T_m^2 C_{p,\max} / \Delta H_{\text{cal}}$, cooperativity unit $\text{CU} = \Delta H_{\text{vH}} / \Delta H_{\text{cal}}$, signed $\Delta C_p$, $\Delta S(T_m)$, and **Gibbs–Helmholtz $\Delta G(T)$** curve with cold denaturation temperature estimate $T_{\text{cold}}$
 
 ### Denaturation Models (with Standard Errors, $R^2$, RMSE, $\chi^2_{\text{red}}$)

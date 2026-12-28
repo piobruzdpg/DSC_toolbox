@@ -100,7 +100,7 @@ pub fn save_full_report(
         let f = File::create(format!("{p_str}_Summary.csv")).map_err(|e| e.to_string())?;
         let mut w = BufWriter::new(f);
         writeln!(w, "Key,Value").map_err(|e| e.to_string())?;
-        writeln!(w, "Software,DSC Toolbox 2.0.0").map_err(|e| e.to_string())?;
+        writeln!(w, "Software,DSC Toolbox 2.0.1").map_err(|e| e.to_string())?;
         writeln!(w, "Date,{}", Local::now().format("%Y-%m-%d %H:%M:%S"))
             .map_err(|e| e.to_string())?;
         writeln!(w, "Sample,{}", csv_escape(sample_label)).map_err(|e| e.to_string())?;
