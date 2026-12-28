@@ -28,10 +28,12 @@ Lightweight, native **Differential Scanning Calorimetry (DSC)** analysis tool fo
 2. **Two-State Scaled ($A_w$)** — adds concentration/active-fraction scaling factor $A_w$ matching TA NanoAnalyze
 3. **Two-State with $\Delta C_p$** ($N \rightleftharpoons U$, temperature-dependent $\Delta H(T)$ and $\Delta G(T)$)
 4. **Two-State Scaled + $\Delta C_p$** ($A_w$, $\Delta H_0$, $T_m$, $\Delta C_p$)
-5. **Deconvolution: $2 \times$ Two-State**, **$2 \times$ Two-State Scaled ($A_w$)**, and **$3 \times$ Two-State** (plots individual components — ideal for multi-domain proteins and lysozyme rescans)
-6. **Irreversible Kinetic** ($N \to D$, first-order Arrhenius rate)
-7. **Lumry–Eyring** ($N \rightleftharpoons U \to D$)
-8. **Zimm–Bragg (in water)** (per residue $\times N$, $q = 16$)
+5. **Deconvolution: $2 \times$ Two-State**, **$2 \times$ Two-State Scaled ($A_w$)**, and **$3 \times$ Two-State** (smart peak/shoulder detection + individual component curves — ideal for multi-domain proteins and lysozyme rescans)
+6. **Irreversible Kinetic** ($N \to D$) & **Irreversible Scaled ($A_w$)**
+7. **Lumry–Eyring** ($N \rightleftharpoons U \to D$) & **Lumry–Eyring Scaled ($A_w$)**
+8. **Zimm–Bragg (in water)** (per residue $\times N$, $q = 16$) & **Zimm–Bragg Scaled ($A_w$)**
+
+All models feature **draggable `p0` controls (`DragValue`)**, **live `p0` preview** (including multi-peak starting components), and **`Fit → p0`** for effortless manual seeding before fitting.
 
 ### Comparison & Export
 - **Results Table** tab for accumulating and comparing multiple scans (e.g., scan 1 vs. rescan, cosolute concentration series)

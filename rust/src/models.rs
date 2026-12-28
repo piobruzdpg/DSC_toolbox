@@ -15,8 +15,11 @@ pub enum ModelKind {
     MultiTwoStateScaled2,
     MultiTwoState3,
     Irreversible,
+    IrreversibleScaled,
     LumryEyring,
+    LumryEyringScaled,
     ZimmBragg,
+    ZimmBraggScaled,
 }
 
 impl ModelKind {
@@ -30,8 +33,11 @@ impl ModelKind {
             ModelKind::MultiTwoStateScaled2 => "Deconvolution: 2 × Two-State Scaled (Aw)",
             ModelKind::MultiTwoState3 => "Deconvolution: 3 × Two-State",
             ModelKind::Irreversible => "Irreversible Kinetic (N → D)",
+            ModelKind::IrreversibleScaled => "Irreversible Scaled (Aw, N → D)",
             ModelKind::LumryEyring => "Lumry–Eyring (N ⇌ U → D)",
+            ModelKind::LumryEyringScaled => "Lumry–Eyring Scaled (Aw, N ⇌ U → D)",
             ModelKind::ZimmBragg => "Zimm–Bragg (in water)",
+            ModelKind::ZimmBraggScaled => "Zimm–Bragg Scaled (Aw, in water)",
         }
     }
 
@@ -61,12 +67,25 @@ impl ModelKind {
                 "Tm₃ [°C]",
             ],
             ModelKind::Irreversible => &["ΔH [kJ/mol]", "Ea [kJ/mol]", "T* [°C]"],
+            ModelKind::IrreversibleScaled => {
+                &["Aw [scale]", "ΔH [kJ/mol]", "Ea [kJ/mol]", "T* [°C]"]
+            }
             ModelKind::LumryEyring => &["ΔH [kJ/mol]", "Tm [°C]", "Ea [kJ/mol]", "T* [°C]"],
+            ModelKind::LumryEyringScaled => &[
+                "Aw [scale]",
+                "ΔH [kJ/mol]",
+                "Tm [°C]",
+                "Ea [kJ/mol]",
+                "T* [°C]",
+            ],
             ModelKind::ZimmBragg => &["t₀ [K]", "h [kJ/mol]", "h_ps [kJ/mol]", "Q (1/σ)"],
+            ModelKind::ZimmBraggScaled => {
+                &["Aw [scale]", "t₀ [K]", "h [kJ/mol]", "h_ps [kJ/mol]", "Q (1/σ)"]
+            }
         }
     }
 
-    pub const ALL: [ModelKind; 10] = [
+    pub const ALL: [ModelKind; 13] = [
         ModelKind::TwoState,
         ModelKind::TwoStateScaled,
         ModelKind::TwoStateDeltaCp,
@@ -75,8 +94,11 @@ impl ModelKind {
         ModelKind::MultiTwoStateScaled2,
         ModelKind::MultiTwoState3,
         ModelKind::Irreversible,
+        ModelKind::IrreversibleScaled,
         ModelKind::LumryEyring,
+        ModelKind::LumryEyringScaled,
         ModelKind::ZimmBragg,
+        ModelKind::ZimmBraggScaled,
     ];
 }
 
@@ -339,6 +361,12 @@ pub fn eval_model(kind: ModelKind, t_c: &[f64], params: &[f64], ctx: &FitContext
         ModelKind::Irreversible => {
             eval_irreversible(t_c, params[0], params[1], params[2], ctx.rate_c_min)
         }
+        ModelKind::IrreversibleScaled => {
+            eval_irreversible(t_c, params[1], params[2], params[3], ctx.rate_c_min)
+                .into_iter()
+                .map(|v| params[0] * v)
+                .collect()
+        }
         ModelKind::LumryEyring => eval_lumry_eyring(
             t_c,
             params[0],
@@ -347,6 +375,17 @@ pub fn eval_model(kind: ModelKind, t_c: &[f64], params: &[f64], ctx: &FitContext
             params[3],
             ctx.rate_c_min,
         ),
+        ModelKind::LumryEyringScaled => eval_lumry_eyring(
+            t_c,
+            params[1],
+            params[2],
+            params[3],
+            params[4],
+            ctx.rate_c_min,
+        )
+        .into_iter()
+        .map(|v| params[0] * v)
+        .collect(),
         ModelKind::ZimmBragg => eval_zimm_bragg_molar(
             t_c,
             params[0],
@@ -356,7 +395,127 @@ pub fn eval_model(kind: ModelKind, t_c: &[f64], params: &[f64], ctx: &FitContext
             ctx.num_residues,
             ctx.q_water,
         ),
+        ModelKind::ZimmBraggScaled => eval_zimm_bragg_molar(
+            t_c,
+            params[1],
+            params[2],
+            params[3],
+            params[4],
+            ctx.num_residues,
+            ctx.q_water,
+        )
+        .into_iter()
+        .map(|v| params[0] * v)
+        .collect(),
     }
+}
+
+/// Evaluate individual component curves for multi-peak models (used for both fit and live p0 preview).
+pub fn eval_components(kind: ModelKind, t_c: &[f64], params: &[f64]) -> Vec<(String, Vec<f64>)> {
+    let mut out = Vec::new();
+    if matches!(kind, ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3) {
+        for (idx, pair) in params.chunks_exact(2).enumerate() {
+            out.push((
+                format!("Peak {} (Tm={:.2} °C)", idx + 1, pair[1]),
+                eval_two_state(t_c, pair[0], pair[1]),
+            ));
+        }
+    } else if kind == ModelKind::MultiTwoStateScaled2 {
+        for (idx, triple) in params.chunks_exact(3).enumerate() {
+            let scaled: Vec<f64> = eval_two_state(t_c, triple[1], triple[2])
+                .into_iter()
+                .map(|v| triple[0] * v)
+                .collect();
+            out.push((
+                format!(
+                    "Peak {} (Aw={:.2}, Tm={:.2} °C)",
+                    idx + 1,
+                    triple[0],
+                    triple[2]
+                ),
+                scaled,
+            ));
+        }
+    }
+    out
+}
+
+/// Detect prominent local peaks (temperature, height) in Cp_excess for smarter multi-peak guesses.
+fn detect_peak_temperatures(t_c: &[f64], cp_ex: &[f64], want: usize) -> Vec<f64> {
+    let n = t_c.len().min(cp_ex.len());
+    if n < 5 || want == 0 {
+        return Vec::new();
+    }
+    let smooth = crate::processing::savgol_smooth(cp_ex, (n / 30).max(5).min(31), 3);
+    let max_val = smooth.iter().copied().fold(0.0_f64, f64::max);
+    let mut cands: Vec<(f64, f64)> = Vec::new();
+    let half = (n / 80).max(2);
+    for i in half..(n - half) {
+        let v = smooth[i];
+        if v <= max_val * 0.08 {
+            continue;
+        }
+        let is_max = (i - half..=i + half).all(|j| v >= smooth[j]);
+        if is_max {
+            cands.push((t_c[i], v));
+        }
+    }
+    cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut chosen: Vec<f64> = Vec::new();
+    for (tp, _) in cands {
+        if chosen.iter().all(|&existing| (existing - tp).abs() >= 3.0) {
+            chosen.push(tp);
+            if chosen.len() == want {
+                break;
+            }
+        }
+    }
+
+    // If fewer distinct peaks found (shoulder peak), place the extra guess on the heavier side of the main peak
+    let t_min = t_c[0];
+    let t_max = t_c[n - 1];
+    let span = (t_max - t_min).max(10.0);
+    if chosen.is_empty() {
+        let tm_idx = smooth
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(n / 2);
+        chosen.push(t_c[tm_idx]);
+    }
+    while chosen.len() < want {
+        let main_t = chosen[0];
+        let mut left_area = 0.0;
+        let mut right_area = 0.0;
+        for i in 1..n {
+            let da = 0.5 * (smooth[i].max(0.0) + smooth[i - 1].max(0.0)) * (t_c[i] - t_c[i - 1]);
+            if t_c[i] < main_t - 1.5 {
+                left_area += da;
+            } else if t_c[i] > main_t + 1.5 {
+                right_area += da;
+            }
+        }
+        let step = span * 0.16;
+        let candidate = if chosen.len() == 1 {
+            if left_area >= right_area {
+                (main_t - step).clamp(t_min + 1.5, main_t - 2.5)
+            } else {
+                (main_t + step).clamp(main_t + 2.5, t_max - 1.5)
+            }
+        } else {
+            let t_lo = chosen.iter().copied().fold(f64::INFINITY, f64::min);
+            let t_hi = chosen.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if t_lo - t_min >= t_max - t_hi {
+                (t_lo - step * 0.8).clamp(t_min + 1.0, t_max - 1.0)
+            } else {
+                (t_hi + step * 0.8).clamp(t_min + 1.0, t_max - 1.0)
+            }
+        };
+        chosen.push(candidate);
+    }
+    chosen.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    chosen
 }
 
 pub fn default_guess_and_bounds(
@@ -404,33 +563,33 @@ pub fn default_guess_and_bounds(
             vec![20.0, 5000.0, t_max + 5.0, 100.0],
         ),
         ModelKind::MultiTwoState2 => {
-            let span = (t_max - t_min).max(10.0);
-            let t1 = (tm_guess - span * 0.15).clamp(t_min + 1.0, t_max - 2.0);
-            let t2 = (tm_guess + span * 0.05).clamp(t1 + 1.0, t_max - 1.0);
+            let tms = detect_peak_temperatures(t_c, cp_ex, 2);
             (
-                vec![dh_est * 0.35, t1, dh_est * 0.65, t2],
-                vec![5.0, t_min - 2.0, 5.0, t_min - 2.0],
+                vec![dh_est * 0.45, tms[0], dh_est * 0.55, tms[1]],
+                vec![50.0, t_min - 2.0, 50.0, t_min - 2.0],
                 vec![5000.0, t_max + 5.0, 5000.0, t_max + 5.0],
             )
         }
         ModelKind::MultiTwoStateScaled2 => {
-            let span = (t_max - t_min).max(10.0);
-            let t1 = (tm_guess - span * 0.15).clamp(t_min + 1.0, t_max - 2.0);
-            let t2 = (tm_guess + span * 0.05).clamp(t1 + 1.0, t_max - 1.0);
+            let tms = detect_peak_temperatures(t_c, cp_ex, 2);
             (
-                vec![aw_est * 0.35, dh_vh_est * 0.8, t1, aw_est * 0.65, dh_vh_est, t2],
-                vec![0.001, 10.0, t_min - 2.0, 0.001, 10.0, t_min - 2.0],
+                vec![aw_est * 0.45, 380.0, tms[0], aw_est * 0.55, 480.0, tms[1]],
+                vec![0.01, 50.0, t_min - 2.0, 0.01, 50.0, t_min - 2.0],
                 vec![20.0, 5000.0, t_max + 5.0, 20.0, 5000.0, t_max + 5.0],
             )
         }
         ModelKind::MultiTwoState3 => {
-            let span = (t_max - t_min).max(15.0);
-            let t1 = (tm_guess - span * 0.22).clamp(t_min + 1.0, t_max - 4.0);
-            let t2 = tm_guess.clamp(t1 + 1.0, t_max - 2.0);
-            let t3 = (tm_guess + span * 0.14).clamp(t2 + 1.0, t_max - 1.0);
+            let tms = detect_peak_temperatures(t_c, cp_ex, 3);
             (
-                vec![dh_est * 0.25, t1, dh_est * 0.50, t2, dh_est * 0.25, t3],
-                vec![5.0, t_min - 2.0, 5.0, t_min - 2.0, 5.0, t_min - 2.0],
+                vec![
+                    dh_est * 0.25,
+                    tms[0],
+                    dh_est * 0.50,
+                    tms[1],
+                    dh_est * 0.25,
+                    tms[2],
+                ],
+                vec![50.0, t_min - 2.0, 50.0, t_min - 2.0, 50.0, t_min - 2.0],
                 vec![5000.0, t_max + 5.0, 5000.0, t_max + 5.0, 5000.0, t_max + 5.0],
             )
         }
@@ -439,10 +598,20 @@ pub fn default_guess_and_bounds(
             vec![10.0, 20.0, t_min - 5.0],
             vec![5000.0, 3000.0, t_max + 15.0],
         ),
+        ModelKind::IrreversibleScaled => (
+            vec![1.0, dh_est, 400.0, tm_guess],
+            vec![0.01, 10.0, 20.0, t_min - 5.0],
+            vec![20.0, 5000.0, 3000.0, t_max + 15.0],
+        ),
         ModelKind::LumryEyring => (
             vec![dh_est, tm_guess, 400.0, tm_guess + 5.0],
             vec![10.0, t_min - 5.0, 20.0, t_min - 5.0],
             vec![5000.0, t_max + 10.0, 3000.0, t_max + 25.0],
+        ),
+        ModelKind::LumryEyringScaled => (
+            vec![1.0, dh_est, tm_guess, 400.0, tm_guess + 5.0],
+            vec![0.01, 10.0, t_min - 5.0, 20.0, t_min - 5.0],
+            vec![20.0, 5000.0, t_max + 10.0, 3000.0, t_max + 25.0],
         ),
         ModelKind::ZimmBragg => {
             let _ = ctx;
@@ -451,6 +620,15 @@ pub fn default_guess_and_bounds(
                 vec![t0_guess, 1.5, 4.5, 2500.0],
                 vec![150.0, 0.05, 0.1, 10.0],
                 vec![(t_min + 273.15 - 0.1).max(201.0), 50.0, 50.0, 1e7],
+            )
+        }
+        ModelKind::ZimmBraggScaled => {
+            let _ = ctx;
+            let t0_guess = (t_min + 273.15 - 1.0).max(200.0);
+            (
+                vec![1.0, t0_guess, 1.5, 4.5, 2500.0],
+                vec![0.01, 150.0, 0.05, 0.1, 10.0],
+                vec![20.0, (t_min + 273.15 - 0.1).max(201.0), 50.0, 50.0, 1e7],
             )
         }
     }
@@ -732,26 +910,7 @@ pub fn fit_model(
         f64::INFINITY
     };
 
-    let mut components_full = Vec::new();
-    if matches!(kind, ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3) {
-        for (idx, pair) in params.chunks_exact(2).enumerate() {
-            components_full.push((
-                format!("Peak {} (Tm={:.2} °C)", idx + 1, pair[1]),
-                eval_two_state(t_full, pair[0], pair[1]),
-            ));
-        }
-    } else if kind == ModelKind::MultiTwoStateScaled2 {
-        for (idx, triple) in params.chunks_exact(3).enumerate() {
-            let scaled: Vec<f64> = eval_two_state(t_full, triple[1], triple[2])
-                .into_iter()
-                .map(|v| triple[0] * v)
-                .collect();
-            components_full.push((
-                format!("Peak {} (Aw={:.2}, Tm={:.2} °C)", idx + 1, triple[0], triple[2]),
-                scaled,
-            ));
-        }
-    }
+    let components_full = eval_components(kind, t_full, &params);
 
     Ok(FitResult {
         kind,
@@ -938,5 +1097,46 @@ mod tests {
         assert!(res.r_squared > 0.9999, "R2={}", res.r_squared);
         assert!((res.params[0] - 0.45).abs() < 0.05, "Aw1={}", res.params[0]);
         assert!((res.params[3] - 0.78).abs() < 0.05, "Aw2={}", res.params[3]);
+    }
+
+    #[test]
+    fn irreversible_scaled_recovers_aw() {
+        let t: Vec<f64> = (0..400).map(|i| 30.0 + (i as f64) * 0.15).collect();
+        let y: Vec<f64> = eval_irreversible(&t, 460.0, 310.0, 65.0, 1.0)
+            .into_iter()
+            .map(|v| 0.75 * v)
+            .collect();
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let p0 = [0.8, 450.0, 300.0, 65.0];
+        let lo = [0.05, 10.0, 20.0, 30.0];
+        let hi = [10.0, 2000.0, 2000.0, 100.0];
+        let res = fit_model(
+            ModelKind::IrreversibleScaled,
+            &t,
+            &y,
+            None,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!(res.r_squared > 0.9999, "R2={}", res.r_squared);
+        assert!((res.params[0] - 0.75).abs() < 0.05, "Aw={}", res.params[0]);
+    }
+
+    #[test]
+    fn peak_detector_finds_two_separated_peaks() {
+        let t: Vec<f64> = (0..500).map(|i| 30.0 + (i as f64) * 0.14).collect();
+        let y = eval_multi_two_state(&t, &[250.0, 56.0, 450.0, 74.0]);
+        let peaks = detect_peak_temperatures(&t, &y, 2);
+        assert_eq!(peaks.len(), 2);
+        assert!((peaks[0] - 56.0).abs() < 1.5, "p0={}", peaks[0]);
+        assert!((peaks[1] - 74.0).abs() < 1.5, "p1={}", peaks[1]);
     }
 }

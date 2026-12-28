@@ -14,7 +14,7 @@ use rfd::FileDialog;
 use io_export::{
     load_session, save_full_report, save_results_table, save_session, SavedResultRow, SessionState,
 };
-use models::{default_guess_and_bounds, fit_model, FitContext, FitResult, ModelKind};
+use models::{default_guess_and_bounds, eval_components, eval_model, fit_model, FitContext, FitResult, ModelKind};
 use processing::{
     downsample_lttb, gibbs_helmholtz, process_scan, BaselineConfig, BaselineMethod, ProcessedData,
 };
@@ -98,6 +98,20 @@ fn handle_right_drag_pan(plot_ui: &mut egui_plot::PlotUi) {
     }
 }
 
+fn param_drag_speed(name: &str) -> f64 {
+    if name.starts_with("Aw") {
+        0.005
+    } else if name.starts_with("Tm") || name.starts_with("T*") || name.starts_with("t₀") {
+        0.05
+    } else if name.starts_with("ΔCp") || name.starts_with("h ") || name.starts_with("h_") {
+        0.05
+    } else if name.starts_with('Q') {
+        10.0
+    } else {
+        1.0
+    }
+}
+
 struct DscApp {
     // Loaded files & scans
     sample_path: Option<String>,
@@ -136,6 +150,7 @@ struct DscApp {
     // Model parameters
     model_kind: ModelKind,
     fast_fit: bool,
+    show_p0_preview: bool,
     p0_strs: Vec<String>,
     lo_strs: Vec<String>,
     hi_strs: Vec<String>,
@@ -189,6 +204,7 @@ impl Default for DscApp {
             excl_t2_str: "90.0".into(),
             model_kind: ModelKind::TwoState,
             fast_fit: true,
+            show_p0_preview: true,
             p0_strs: Vec::new(),
             lo_strs: Vec::new(),
             hi_strs: Vec::new(),
@@ -770,7 +786,7 @@ impl DscApp {
             return;
         };
         let state = SessionState {
-            version: "2.0.3".into(),
+            version: "2.0.4".into(),
             sample_path: self.sample_path.clone(),
             sample_scan_idx: self.sample_idx,
             buffer_path: self.buffer_path.clone(),
@@ -954,7 +970,7 @@ impl eframe::App for DscApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.0.3 (Rust Edition)").strong());
+                    ui.label(egui::RichText::new("DSC Toolbox v2.0.4 (Rust Edition)").strong());
                     ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc) & ASCII");
                     ui.label("Models: Two-State, Two-State+ΔCp, 2×/3× Deconvolution, Irreversible, Lumry–Eyring, Zimm–Bragg");
                     ui.add_space(4.0);
@@ -1292,7 +1308,11 @@ impl eframe::App for DscApp {
                             if self.model_kind != prev_kind {
                                 self.reset_model_fields_defaults();
                             }
-                            ui.checkbox(&mut self.fast_fit, "Fast fit (≤1000 pts refinement)");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.fast_fit, "Fast fit (≤1000 pts)");
+                                ui.checkbox(&mut self.show_p0_preview, "Live p0 preview")
+                                    .on_hover_text("Draw the initial guess (p0) and multi-peak components live on tab 3 while dragging parameters");
+                            });
 
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut self.excl_enabled, "Exclude from fit:")
@@ -1324,28 +1344,60 @@ impl eframe::App for DscApp {
                             if self.p0_strs.len() != pnames.len() {
                                 self.reset_model_fields_defaults();
                             }
+                            let mut any_p0_changed = false;
                             egui::Grid::new("model_p0_grid").num_columns(4).spacing([4.0, 2.0]).show(ui, |ui| {
                                 ui.label(egui::RichText::new("Param").small().strong());
-                                ui.label(egui::RichText::new("p0").small().strong());
+                                ui.label(egui::RichText::new("p0 (drag)").small().strong());
                                 ui.label(egui::RichText::new("min").small().strong());
                                 ui.label(egui::RichText::new("max").small().strong());
                                 ui.end_row();
                                 for (i, nm) in pnames.iter().enumerate() {
                                     let short = nm.split(' ').next().unwrap_or(nm);
                                     ui.label(egui::RichText::new(short).small());
-                                    ui.add(egui::TextEdit::singleline(&mut self.p0_strs[i]).desired_width(60.0));
+                                    let lo_val = parse_f64_pl(&self.lo_strs[i]).unwrap_or(f64::NEG_INFINITY);
+                                    let hi_val = parse_f64_pl(&self.hi_strs[i]).unwrap_or(f64::INFINITY).max(lo_val);
+                                    let mut cur_val = parse_f64_pl(&self.p0_strs[i]).unwrap_or(0.0);
+                                    let drag_resp = ui
+                                        .add(
+                                            egui::DragValue::new(&mut cur_val)
+                                                .speed(param_drag_speed(nm))
+                                                .range(lo_val..=hi_val)
+                                                .max_decimals(3),
+                                        )
+                                        .on_hover_text("Drag left/right to tune live (Shift = fine), or click to type");
+                                    if drag_resp.changed() {
+                                        self.p0_strs[i] = format!("{cur_val:.4}");
+                                        any_p0_changed = true;
+                                    }
                                     ui.add(egui::TextEdit::singleline(&mut self.lo_strs[i]).desired_width(54.0));
                                     ui.add(egui::TextEdit::singleline(&mut self.hi_strs[i]).desired_width(54.0));
                                     ui.end_row();
                                 }
                             });
+                            if any_p0_changed && self.processed.is_some() {
+                                self.show_p0_preview = true;
+                                self.active_tab = ViewTab::Fit;
+                            }
 
                             ui.horizontal(|ui| {
                                 if ui.button("Auto Guess").clicked() {
                                     self.reset_model_fields_defaults();
                                 }
                                 if ui
-                                    .add_sized([130.0, 26.0], egui::Button::new(egui::RichText::new("Fit Model!").strong()))
+                                    .add_enabled(
+                                        self.fit_result.is_some(),
+                                        egui::Button::new("Fit → p0"),
+                                    )
+                                    .on_hover_text("Copy the latest fitted parameters into p0 for fine manual tuning")
+                                    .clicked()
+                                {
+                                    if let Some(ref fr) = self.fit_result {
+                                        self.p0_strs = fr.params.iter().map(|v| format!("{v:.4}")).collect();
+                                        self.show_p0_preview = true;
+                                    }
+                                }
+                                if ui
+                                    .add_sized([100.0, 26.0], egui::Button::new(egui::RichText::new("Fit Model!").strong()))
                                     .clicked()
                                 {
                                     self.run_fit();
@@ -1578,8 +1630,8 @@ impl eframe::App for DscApp {
                             ui,
                             frame,
                             band,
-                            egui::Color32::from_rgba_unmultiplied(80, 200, 120, 18),
-                            egui::Color32::from_rgba_unmultiplied(80, 200, 120, 110),
+                            egui::Color32::from_rgba_unmultiplied(80, 200, 120, 9),
+                            egui::Color32::from_rgba_unmultiplied(80, 200, 120, 65),
                         );
                     }
                     if let Some((frame, band)) = band_post {
@@ -1587,8 +1639,8 @@ impl eframe::App for DscApp {
                             ui,
                             frame,
                             band,
-                            egui::Color32::from_rgba_unmultiplied(230, 120, 120, 18),
-                            egui::Color32::from_rgba_unmultiplied(230, 120, 120, 110),
+                            egui::Color32::from_rgba_unmultiplied(230, 120, 120, 9),
+                            egui::Color32::from_rgba_unmultiplied(230, 120, 120, 65),
                         );
                     }
                 }
@@ -1624,6 +1676,50 @@ impl eframe::App for DscApp {
                                         );
                                     }
                                 }
+                                if self.show_p0_preview {
+                                    let p0_vals: Vec<f64> = self
+                                        .p0_strs
+                                        .iter()
+                                        .map(|s| parse_f64_pl(s).unwrap_or(0.0))
+                                        .collect();
+                                    if p0_vals.len() == self.model_kind.param_names().len() {
+                                        let ctx = self.fit_context();
+                                        // Evaluate p0 on <= 400 evenly spaced points for crisp 60 FPS preview
+                                        let n_prev = pd.temp_cp.len().min(400);
+                                        let t_prev: Vec<f64> = (0..n_prev)
+                                            .map(|i| {
+                                                let idx = (i * (pd.temp_cp.len() - 1)) / (n_prev - 1).max(1);
+                                                pd.temp_cp[idx]
+                                            })
+                                            .collect();
+                                        let y_prev = eval_model(self.model_kind, &t_prev, &p0_vals, &ctx);
+                                        let prev_pts: PlotPoints = t_prev
+                                            .iter()
+                                            .zip(y_prev.iter())
+                                            .map(|(&x, &y)| [x, y])
+                                            .collect();
+                                        plot_ui.line(
+                                            Line::new(prev_pts)
+                                                .name("Initial guess (p0)")
+                                                .color(egui::Color32::from_rgba_unmultiplied(255, 209, 102, 220))
+                                                .style(LineStyle::Dashed { length: 6.0 })
+                                                .width(1.6_f32),
+                                        );
+                                        for (nm, comp) in eval_components(self.model_kind, &t_prev, &p0_vals) {
+                                            let cp_pts: PlotPoints = t_prev
+                                                .iter()
+                                                .zip(comp.iter())
+                                                .map(|(&x, &y)| [x, y])
+                                                .collect();
+                                            plot_ui.line(
+                                                Line::new(cp_pts)
+                                                    .name(format!("p0 {nm}"))
+                                                    .style(LineStyle::Dotted { spacing: 4.0 })
+                                                    .width(1.2_f32),
+                                            );
+                                        }
+                                    }
+                                }
                                 if let Some(ref fr) = self.fit_result {
                                     let fit_pts: PlotPoints =
                                         downsample_lttb(&pd.temp_cp, &fr.curve_full, MAX_PLOT_POINTS).into();
@@ -1656,8 +1752,8 @@ impl eframe::App for DscApp {
                                 ui,
                                 frame,
                                 band,
-                                egui::Color32::from_rgba_unmultiplied(230, 80, 80, 18),
-                                egui::Color32::from_rgba_unmultiplied(230, 80, 80, 110),
+                                egui::Color32::from_rgba_unmultiplied(230, 80, 80, 9),
+                                egui::Color32::from_rgba_unmultiplied(230, 80, 80, 65),
                             );
                         }
                     });
@@ -1919,7 +2015,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.0.3 — Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.0.4 — Calorimetry Analyzer"),
         ..Default::default()
     };
 
