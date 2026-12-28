@@ -1,0 +1,33 @@
+# macOS
+.DS_Store
+__MACOSX/
+
+# Editors / IDEs
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Rust build artifacts
+rust/target/
+
+# Local build / release outputs
+dist/
+build/
+*.dmg
+*.app/
+
+# Private research / raw measurement datasets (do not commit)
+dane_testowe/
+DSC_wyniki/
+*.dsc
+*.csc
+*.xlsx
+paper.pdf
+Zimm-Bragg model.pdf
+Zimm*Bragg model/
+stanislav.csv

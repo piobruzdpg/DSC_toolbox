@@ -1,0 +1,1524 @@
+mod io_export;
+mod models;
+mod processing;
+mod readers;
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use eframe::egui;
+use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, VLine};
+use rfd::FileDialog;
+
+use io_export::{
+    load_session, save_full_report, save_results_table, save_session, SavedResultRow, SessionState,
+};
+use models::{default_guess_and_bounds, fit_model, FitContext, FitResult, ModelKind};
+use processing::{
+    downsample_lttb, gibbs_helmholtz, process_scan, BaselineConfig, BaselineMethod, ProcessedData,
+};
+use readers::{read_dsc_or_ascii, RawScan, SignalUnit, TempUnit};
+
+const MAX_PLOT_POINTS: usize = 2500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewTab {
+    Raw,
+    Baseline,
+    Fit,
+    Gibbs,
+    Table,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickMode {
+    None,
+    Pre,
+    Post,
+    Exclude,
+}
+
+struct DscApp {
+    // Loaded files & scans
+    sample_path: Option<String>,
+    sample_scans: Vec<RawScan>,
+    sample_idx: usize,
+    sample_temp_unit: TempUnit,
+    sample_signal_unit: SignalUnit,
+
+    buffer_path: Option<String>,
+    buffer_scans: Vec<RawScan>,
+    buffer_idx: usize,
+    use_sample_scan_as_buffer: bool,
+    buffer_from_sample_idx: usize,
+
+    // Experimental parameters
+    mw_kda_str: String,
+    vol_ml_str: String,
+    conc_mg_ml_str: String,
+    rate_c_min_str: String,
+    num_residues_str: String,
+    q_water_str: String,
+
+    // Processing & baseline parameters
+    t_min_str: String,
+    t_max_str: String,
+    baseline_method: BaselineMethod,
+    pre_t1_str: String,
+    pre_t2_str: String,
+    post_t1_str: String,
+    post_t2_str: String,
+    sg_window_str: String,
+    excl_enabled: bool,
+    excl_t1_str: String,
+    excl_t2_str: String,
+
+    // Model parameters
+    model_kind: ModelKind,
+    fast_fit: bool,
+    p0_strs: Vec<String>,
+    lo_strs: Vec<String>,
+    hi_strs: Vec<String>,
+
+    // Computed state
+    processed: Option<ProcessedData>,
+    fit_result: Option<FitResult>,
+    results_table: Vec<SavedResultRow>,
+
+    // UI state
+    active_tab: ViewTab,
+    pick_mode: PickMode,
+    pick_first_t: Option<f64>,
+    dark_mode: bool,
+    reset_plots: bool,
+    show_about: bool,
+    status_msg: String,
+    error_msg: Option<String>,
+    info_msg: Option<(String, String)>,
+}
+
+impl Default for DscApp {
+    fn default() -> Self {
+        let mut app = Self {
+            sample_path: None,
+            sample_scans: Vec::new(),
+            sample_idx: 0,
+            sample_temp_unit: TempUnit::Celsius,
+            sample_signal_unit: SignalUnit::MicroWatt,
+            buffer_path: None,
+            buffer_scans: Vec::new(),
+            buffer_idx: 0,
+            use_sample_scan_as_buffer: false,
+            buffer_from_sample_idx: 0,
+            mw_kda_str: "14.307".into(),
+            vol_ml_str: "0.299".into(),
+            conc_mg_ml_str: "1.0".into(),
+            rate_c_min_str: "1.0".into(),
+            num_residues_str: "129".into(),
+            q_water_str: "16.0".into(),
+            t_min_str: "35.0".into(),
+            t_max_str: "90.0".into(),
+            baseline_method: BaselineMethod::SigmoidalProgress,
+            pre_t1_str: "40.0".into(),
+            pre_t2_str: "55.0".into(),
+            post_t1_str: "82.0".into(),
+            post_t2_str: "88.0".into(),
+            sg_window_str: "51".into(),
+            excl_enabled: false,
+            excl_t1_str: "80.0".into(),
+            excl_t2_str: "90.0".into(),
+            model_kind: ModelKind::TwoState,
+            fast_fit: true,
+            p0_strs: Vec::new(),
+            lo_strs: Vec::new(),
+            hi_strs: Vec::new(),
+            processed: None,
+            fit_result: None,
+            results_table: Vec::new(),
+            active_tab: ViewTab::Raw,
+            pick_mode: PickMode::None,
+            pick_first_t: None,
+            dark_mode: true,
+            reset_plots: false,
+            show_about: false,
+            status_msg: "Ready. Open a Nano DSC (.dsc) or CSV/TXT scan file.".into(),
+            error_msg: None,
+            info_msg: None,
+        };
+        app.reset_model_fields_defaults();
+        app
+    }
+}
+
+impl DscApp {
+    fn reset_model_fields_defaults(&mut self) {
+        let m = self.model_kind.param_names().len();
+        self.p0_strs = vec!["0".into(); m];
+        self.lo_strs = vec!["0".into(); m];
+        self.hi_strs = vec!["1000".into(); m];
+        if let Some(ref proc_data) = self.processed {
+            let ctx = self.fit_context();
+            let (p0, lo, hi) =
+                default_guess_and_bounds(self.model_kind, &proc_data.temp_cp, &proc_data.cp_excess, &ctx);
+            self.p0_strs = p0.iter().map(|v| format!("{v:.4}")).collect();
+            self.lo_strs = lo.iter().map(|v| format!("{v:.4}")).collect();
+            self.hi_strs = hi.iter().map(|v| format!("{v:.4}")).collect();
+        }
+    }
+
+    fn fit_context(&self) -> FitContext {
+        FitContext {
+            rate_c_min: self
+                .rate_c_min_str
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(1.0)
+                .max(1e-4),
+            num_residues: self.num_residues_str.trim().parse::<usize>().unwrap_or(129).max(1),
+            q_water: self
+                .q_water_str
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(16.0)
+                .max(1.0),
+        }
+    }
+
+    fn current_sample(&self) -> Option<&RawScan> {
+        self.sample_scans.get(self.sample_idx)
+    }
+
+    fn current_buffer(&self) -> Option<&RawScan> {
+        if self.use_sample_scan_as_buffer {
+            if self.buffer_from_sample_idx != self.sample_idx {
+                self.sample_scans.get(self.buffer_from_sample_idx)
+            } else {
+                None
+            }
+        } else {
+            self.buffer_scans.get(self.buffer_idx)
+        }
+    }
+
+    fn apply_metadata_from_sample(&mut self) {
+        if let Some(s) = self.current_sample().cloned() {
+            if let Some(r) = s.rate_c_min {
+                self.rate_c_min_str = format!("{r:.3}");
+            }
+            if let Some(vol_ul) = s.cell_volume_ul {
+                if vol_ul > 1.0 {
+                    self.vol_ml_str = format!("{:.4}", vol_ul / 1000.0);
+                }
+            }
+            if let Some(conc) = s.conc_mg_ml {
+                self.conc_mg_ml_str = format!("{conc:.4}");
+            }
+            if let Some(mw) = s.mol_weight_kda {
+                self.mw_kda_str = format!("{mw:.4}");
+            }
+            self.sample_signal_unit = s.default_unit;
+        }
+    }
+
+    fn suggest_temp_ranges_from_sample(&mut self) {
+        if let Some(s) = self.current_sample() {
+            let (lo, hi) = s.temp_bounds();
+            let span = (hi - lo).max(10.0);
+            let t_min = lo + span * 0.1;
+            let t_max = hi - span * 0.02;
+            self.t_min_str = format!("{t_min:.1}");
+            self.t_max_str = format!("{t_max:.1}");
+            let trim_span = (t_max - t_min).max(10.0);
+            self.pre_t1_str = format!("{:.1}", t_min + trim_span * 0.05);
+            self.pre_t2_str = format!("{:.1}", t_min + trim_span * 0.25);
+            self.post_t1_str = format!("{:.1}", t_max - trim_span * 0.18);
+            self.post_t2_str = format!("{:.1}", t_max - trim_span * 0.03);
+        }
+    }
+
+    fn open_file_dialog(title: &str) -> Option<PathBuf> {
+        FileDialog::new()
+            .set_title(title)
+            .add_filter("DSC & Text Files", &["dsc", "DSC", "csv", "CSV", "txt", "TXT", "tsv", "TSV"])
+            .add_filter("All Files", &["*"])
+            .pick_file()
+    }
+
+    fn load_sample_from_path(&mut self, path: PathBuf) {
+        let t0 = Instant::now();
+        match read_dsc_or_ascii(&path, self.sample_temp_unit, self.sample_signal_unit) {
+            Ok(scans) => {
+                let n_scans = scans.len();
+                let n_pts: usize = scans.iter().map(|s| s.temp_c.len()).sum();
+                self.sample_path = Some(path.to_string_lossy().into_owned());
+                self.sample_scans = scans;
+                // Default to first heating scan
+                self.sample_idx = self
+                    .sample_scans
+                    .iter()
+                    .position(|s| s.is_heating)
+                    .unwrap_or(0);
+                // Pick a sensible alternate scan for rescan subtraction (last heating scan if >1)
+                self.buffer_from_sample_idx = self
+                    .sample_scans
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(i, s)| *i != self.sample_idx && s.is_heating)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                self.apply_metadata_from_sample();
+                self.suggest_temp_ranges_from_sample();
+                self.processed = None;
+                self.fit_result = None;
+                self.active_tab = ViewTab::Raw;
+                self.reset_plots = true;
+                self.status_msg = format!(
+                    "Loaded {} ({n_scans} scans, {n_pts} pts) in {:.1} ms.",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn load_buffer_from_path(&mut self, path: PathBuf) {
+        let t0 = Instant::now();
+        match read_dsc_or_ascii(&path, self.sample_temp_unit, self.sample_signal_unit) {
+            Ok(scans) => {
+                let n_scans = scans.len();
+                let n_pts: usize = scans.iter().map(|s| s.temp_c.len()).sum();
+                self.buffer_path = Some(path.to_string_lossy().into_owned());
+                self.buffer_scans = scans;
+                self.use_sample_scan_as_buffer = false;
+                // Prefer the last heating scan for buffer equilibration
+                self.buffer_idx = self
+                    .buffer_scans
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, s)| s.is_heating)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                self.reset_plots = true;
+                self.status_msg = format!(
+                    "Loaded buffer {} ({n_scans} scans, {n_pts} pts) in {:.1} ms.",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn run_processing(&mut self, switch_tab: bool) {
+        let Some(sample) = self.current_sample().cloned() else {
+            self.error_msg = Some("Load a sample scan first.".into());
+            return;
+        };
+        let buffer = self.current_buffer().cloned();
+        let mw: f64 = self.mw_kda_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+        let vol: f64 = self.vol_ml_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+        let conc: f64 = self.conc_mg_ml_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+        let rate: f64 = self.rate_c_min_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+        let t_min: f64 = self
+            .t_min_str
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .unwrap_or_else(|_| sample.temp_bounds().0);
+        let t_max: f64 = self
+            .t_max_str
+            .trim()
+            .replace(',', ".")
+            .parse()
+            .unwrap_or_else(|_| sample.temp_bounds().1);
+        let pre1: f64 = self.pre_t1_str.trim().replace(',', ".").parse().unwrap_or(t_min);
+        let pre2: f64 = self.pre_t2_str.trim().replace(',', ".").parse().unwrap_or(t_min + 10.0);
+        let post1: f64 = self.post_t1_str.trim().replace(',', ".").parse().unwrap_or(t_max - 10.0);
+        let post2: f64 = self.post_t2_str.trim().replace(',', ".").parse().unwrap_or(t_max);
+        let sg_window: usize = self.sg_window_str.trim().parse().unwrap_or(51);
+
+        let cfg = BaselineConfig {
+            method: self.baseline_method,
+            pre_range: (pre1, pre2),
+            post_range: (post1, post2),
+            sg_window,
+        };
+
+        let t0 = Instant::now();
+        match process_scan(
+            &sample,
+            buffer.as_ref(),
+            self.sample_signal_unit,
+            mw,
+            vol,
+            conc,
+            rate,
+            t_min,
+            t_max,
+            &cfg,
+        ) {
+            Ok(data) => {
+                let n = data.temp_cp.len();
+                let tm = data.thermo.tm_c;
+                let dh_cal = data.thermo.delta_h_cal_j_mol / 1000.0;
+                self.processed = Some(data);
+                self.fit_result = None;
+                self.reset_model_fields_defaults();
+                if switch_tab {
+                    self.active_tab = ViewTab::Baseline;
+                    self.reset_plots = true;
+                }
+                self.status_msg = format!(
+                    "Processed {n} pts in {:.1} ms — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol.",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn run_fit(&mut self) {
+        if self.processed.is_none() {
+            self.run_processing(false);
+        }
+        let Some(ref proc_data) = self.processed else {
+            return;
+        };
+
+        let m = self.model_kind.param_names().len();
+        let ctx = self.fit_context();
+        let (def_p0, def_lo, def_hi) =
+            default_guess_and_bounds(self.model_kind, &proc_data.temp_cp, &proc_data.cp_excess, &ctx);
+
+        let parse_vec = |strs: &[String], fallback: &[f64]| -> Vec<f64> {
+            (0..m)
+                .map(|i| {
+                    strs.get(i)
+                        .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(fallback[i])
+                })
+                .collect()
+        };
+
+        let p0 = parse_vec(&self.p0_strs, &def_p0);
+        let lo = parse_vec(&self.lo_strs, &def_lo);
+        let hi = parse_vec(&self.hi_strs, &def_hi);
+
+        let excl = if self.excl_enabled {
+            let e1: f64 = self.excl_t1_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+            let e2: f64 = self.excl_t2_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+            if (e2 - e1).abs() > 1e-6 {
+                Some((e1, e2))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let t0 = Instant::now();
+        match fit_model(
+            self.model_kind,
+            &proc_data.temp_cp,
+            &proc_data.cp_excess,
+            excl,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            self.fast_fit,
+        ) {
+            Ok(res) => {
+                self.status_msg = format!(
+                    "Fitted {} in {:.1} ms ({} iters, {} pts, R² = {:.5}).",
+                    res.kind.label(),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    res.iterations,
+                    res.n_points_used,
+                    res.r_squared
+                );
+                self.fit_result = Some(res);
+                self.active_tab = ViewTab::Fit;
+                self.reset_plots = true;
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn add_current_to_table(&mut self) {
+        let Some(ref proc_data) = self.processed else {
+            self.error_msg = Some("Run processing first before adding to the results table.".into());
+            return;
+        };
+        let label = self
+            .current_sample()
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| "Scan".into());
+        let th = &proc_data.thermo;
+        let (model_name, r2, rmse, params_summary) = if let Some(ref fr) = self.fit_result {
+            let ps: Vec<String> = fr
+                .param_names
+                .iter()
+                .zip(fr.params.iter())
+                .zip(fr.std_errors.iter())
+                .map(|((nm, val), se)| {
+                    let short = nm.split(' ').next().unwrap_or(nm);
+                    match se {
+                        Some(err) => format!("{short}={val:.2}±{err:.2}"),
+                        None => format!("{short}={val:.2}"),
+                    }
+                })
+                .collect();
+            (fr.kind.label().to_string(), fr.r_squared, fr.rmse, ps.join("; "))
+        } else {
+            ("Model-independent".into(), f64::NAN, f64::NAN, String::new())
+        };
+        self.results_table.push(SavedResultRow {
+            label,
+            model: model_name,
+            tm_c: th.tm_c,
+            dh_cal_kj: th.delta_h_cal_j_mol / 1000.0,
+            dh_vh_kj: th.delta_h_vh_j_mol / 1000.0,
+            cu_ratio: th.cooperativity_ratio,
+            delta_cp_kj: th.delta_cp_j_molk / 1000.0,
+            delta_s_tm_j: th.delta_s_tm_j_molk,
+            r_squared: r2,
+            rmse,
+            params_summary,
+        });
+        self.status_msg = format!("Added row #{} to Results Table.", self.results_table.len());
+    }
+
+    fn export_report(&mut self) {
+        let Some(ref proc_data) = self.processed else {
+            self.error_msg = Some("Run processing first before exporting a report.".into());
+            return;
+        };
+        let Some(path) = FileDialog::new()
+            .add_filter("CSV Files", &["csv"])
+            .set_file_name("dsc_report.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let sample_label = self
+            .current_sample()
+            .map(|s| s.label.as_str())
+            .unwrap_or("Sample");
+        let sample_path = self.sample_path.as_deref().unwrap_or("");
+        let buffer_label = self.current_buffer().map(|b| b.label.as_str());
+        let mw = self.mw_kda_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+        let vol = self.vol_ml_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+        let conc = self.conc_mg_ml_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+        let rate = self.rate_c_min_str.trim().replace(',', ".").parse().unwrap_or(0.0);
+
+        match save_full_report(
+            &path,
+            sample_label,
+            sample_path,
+            buffer_label,
+            proc_data,
+            self.fit_result.as_ref(),
+            mw,
+            vol,
+            conc,
+            rate,
+        ) {
+            Ok(()) => {
+                self.info_msg = Some((
+                    "Report Saved".into(),
+                    format!(
+                        "Saved *_Summary.csv and *_Curves.csv next to:\n{}",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn export_table_csv(&mut self) {
+        if self.results_table.is_empty() {
+            self.error_msg = Some("Results table is empty.".into());
+            return;
+        }
+        let Some(path) = FileDialog::new()
+            .add_filter("CSV Files", &["csv"])
+            .set_file_name("dsc_results_table.csv")
+            .save_file()
+        else {
+            return;
+        };
+        match save_results_table(&path, &self.results_table) {
+            Ok(()) => {
+                self.info_msg = Some(("Saved".into(), format!("Saved table to {}", path.display())));
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn save_session_dialog(&mut self) {
+        let Some(path) = FileDialog::new()
+            .add_filter("DSC Session JSON", &["json"])
+            .set_file_name("dsc_session.json")
+            .save_file()
+        else {
+            return;
+        };
+        let state = SessionState {
+            version: "2.0.0".into(),
+            sample_path: self.sample_path.clone(),
+            sample_scan_idx: self.sample_idx,
+            buffer_path: self.buffer_path.clone(),
+            buffer_scan_idx: self.buffer_idx,
+            use_sample_scan_as_buffer: self.use_sample_scan_as_buffer,
+            sample_temp_unit: self.sample_temp_unit,
+            sample_signal_unit: self.sample_signal_unit,
+            mw_kda: self.mw_kda_str.clone(),
+            vol_ml: self.vol_ml_str.clone(),
+            conc_mg_ml: self.conc_mg_ml_str.clone(),
+            rate_c_min: self.rate_c_min_str.clone(),
+            num_residues: self.num_residues_str.clone(),
+            q_water: self.q_water_str.clone(),
+            t_min: self.t_min_str.clone(),
+            t_max: self.t_max_str.clone(),
+            baseline_method: self.baseline_method,
+            pre_t1: self.pre_t1_str.clone(),
+            pre_t2: self.pre_t2_str.clone(),
+            post_t1: self.post_t1_str.clone(),
+            post_t2: self.post_t2_str.clone(),
+            sg_window: self.sg_window_str.clone(),
+            excl_enabled: self.excl_enabled,
+            excl_t1: self.excl_t1_str.clone(),
+            excl_t2: self.excl_t2_str.clone(),
+            model_kind: self.model_kind,
+            fast_fit: self.fast_fit,
+            results_table: self.results_table.clone(),
+        };
+        match save_session(&path, &state) {
+            Ok(()) => self.status_msg = format!("Session saved to {}", path.display()),
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn load_session_dialog(&mut self) {
+        let Some(path) = FileDialog::new()
+            .add_filter("DSC Session JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match load_session(&path) {
+            Ok(st) => {
+                self.sample_temp_unit = st.sample_temp_unit;
+                self.sample_signal_unit = st.sample_signal_unit;
+                if let Some(sp) = st.sample_path {
+                    self.load_sample_from_path(PathBuf::from(sp));
+                    if st.sample_scan_idx < self.sample_scans.len() {
+                        self.sample_idx = st.sample_scan_idx;
+                    }
+                }
+                if let Some(bp) = st.buffer_path {
+                    self.load_buffer_from_path(PathBuf::from(bp));
+                    if st.buffer_scan_idx < self.buffer_scans.len() {
+                        self.buffer_idx = st.buffer_scan_idx;
+                    }
+                }
+                self.use_sample_scan_as_buffer = st.use_sample_scan_as_buffer;
+                self.mw_kda_str = st.mw_kda;
+                self.vol_ml_str = st.vol_ml;
+                self.conc_mg_ml_str = st.conc_mg_ml;
+                self.rate_c_min_str = st.rate_c_min;
+                self.num_residues_str = st.num_residues;
+                self.q_water_str = st.q_water;
+                self.t_min_str = st.t_min;
+                self.t_max_str = st.t_max;
+                self.baseline_method = st.baseline_method;
+                self.pre_t1_str = st.pre_t1;
+                self.pre_t2_str = st.pre_t2;
+                self.post_t1_str = st.post_t1;
+                self.post_t2_str = st.post_t2;
+                self.sg_window_str = st.sg_window;
+                self.excl_enabled = st.excl_enabled;
+                self.excl_t1_str = st.excl_t1;
+                self.excl_t2_str = st.excl_t2;
+                self.model_kind = st.model_kind;
+                self.fast_fit = st.fast_fit;
+                self.results_table = st.results_table;
+                self.reset_model_fields_defaults();
+                if !self.sample_scans.is_empty() {
+                    self.run_processing(true);
+                }
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn handle_pick_click(&mut self, temp_clicked: f64) {
+        if self.pick_mode == PickMode::None {
+            return;
+        }
+        if let Some(t1) = self.pick_first_t.take() {
+            let (lo, hi) = (t1.min(temp_clicked), t1.max(temp_clicked));
+            match self.pick_mode {
+                PickMode::Pre => {
+                    self.pre_t1_str = format!("{lo:.2}");
+                    self.pre_t2_str = format!("{hi:.2}");
+                    self.baseline_method = BaselineMethod::SigmoidalProgress;
+                    self.status_msg = format!("Pre-transition range set: [{lo:.2}, {hi:.2}] °C");
+                }
+                PickMode::Post => {
+                    self.post_t1_str = format!("{lo:.2}");
+                    self.post_t2_str = format!("{hi:.2}");
+                    self.baseline_method = BaselineMethod::SigmoidalProgress;
+                    self.status_msg = format!("Post-transition range set: [{lo:.2}, {hi:.2}] °C");
+                }
+                PickMode::Exclude => {
+                    self.excl_enabled = true;
+                    self.excl_t1_str = format!("{lo:.2}");
+                    self.excl_t2_str = format!("{hi:.2}");
+                    self.status_msg = format!("Exclusion range set: [{lo:.2}, {hi:.2}] °C");
+                }
+                PickMode::None => {}
+            }
+            self.pick_mode = PickMode::None;
+            self.run_processing(false);
+        } else {
+            self.pick_first_t = Some(temp_clicked);
+            self.status_msg = format!("First point: {temp_clicked:.2} °C — click second boundary.");
+        }
+    }
+}
+
+impl eframe::App for DscApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(err) = self.error_msg.clone() {
+            egui::Window::new("Error")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(&err);
+                    ui.add_space(8.0);
+                    if ui.button("OK").clicked() {
+                        self.error_msg = None;
+                    }
+                });
+        }
+        if let Some((title, msg)) = self.info_msg.clone() {
+            egui::Window::new(&title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(&msg);
+                    ui.add_space(8.0);
+                    if ui.button("OK").clicked() {
+                        self.info_msg = None;
+                    }
+                });
+        }
+        if self.show_about {
+            egui::Window::new("About DSC Toolbox 2.0")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new("DSC Toolbox v2.0.0 (Rust Edition)").strong());
+                    ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc) & ASCII");
+                    ui.label("Models: Two-State, Two-State+ΔCp, 2×/3× Deconvolution, Irreversible, Lumry–Eyring, Zimm–Bragg");
+                    ui.add_space(4.0);
+                    ui.label("Author: Piotr Bruździak, Gdańsk University of Technology");
+                    ui.label("Contact: piotr.bruzdziak@pg.edu.pl");
+                    ui.add_space(8.0);
+                    if ui.button("Close").clicked() {
+                        self.show_about = false;
+                    }
+                });
+        }
+
+        // Bottom status bar
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status_msg);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if self.dark_mode { "Light" } else { "Dark" };
+                    if ui.small_button(lbl).clicked() {
+                        self.dark_mode = !self.dark_mode;
+                        ctx.set_visuals(if self.dark_mode {
+                            egui::Visuals::dark()
+                        } else {
+                            egui::Visuals::light()
+                        });
+                    }
+                    if ui.small_button("About").clicked() {
+                        self.show_about = true;
+                    }
+                });
+            });
+        });
+
+        // Left scrollable control panel
+        egui::SidePanel::left("controls")
+            .resizable(true)
+            .default_width(320.0)
+            .min_width(275.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("DSC Toolbox 2.0");
+                    ui.separator();
+
+                    // 1. Data Loading
+                    egui::CollapsingHeader::new(egui::RichText::new("1. Data Loading (.dsc / CSV)").strong())
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Open Sample...").clicked() {
+                                    if let Some(p) = Self::open_file_dialog("Open Sample Scan") {
+                                        self.load_sample_from_path(p);
+                                    }
+                                }
+                                if ui.button("Open Buffer...").clicked() {
+                                    if let Some(p) = Self::open_file_dialog("Open Buffer Scan") {
+                                        self.load_buffer_from_path(p);
+                                    }
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label("CSV Temp:");
+                                egui::ComboBox::from_id_salt("csv_temp_unit")
+                                    .width(50.0)
+                                    .selected_text(self.sample_temp_unit.label())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.sample_temp_unit, TempUnit::Celsius, "°C");
+                                        ui.selectable_value(&mut self.sample_temp_unit, TempUnit::Kelvin, "K");
+                                    });
+                                ui.label("Unit:");
+                                egui::ComboBox::from_id_salt("sig_unit")
+                                    .width(105.0)
+                                    .selected_text(self.sample_signal_unit.short())
+                                    .show_ui(ui, |ui| {
+                                        for u in SignalUnit::ALL {
+                                            ui.selectable_value(&mut self.sample_signal_unit, u, u.label());
+                                        }
+                                    });
+                            });
+
+                            if !self.sample_scans.is_empty() {
+                                let cur_lbl = self
+                                    .current_sample()
+                                    .map(|s| format!("{} {} ({} pts)", s.label, s.direction_str(), s.temp_c.len()))
+                                    .unwrap_or_default();
+                                egui::ComboBox::from_label("Sample scan")
+                                    .width(210.0)
+                                    .selected_text(cur_lbl)
+                                    .show_ui(ui, |ui| {
+                                        for i in 0..self.sample_scans.len() {
+                                            let s = &self.sample_scans[i];
+                                            let (lo, hi) = s.temp_bounds();
+                                            let txt = format!(
+                                                "{} {} [{:.0}–{:.0}°C, {} pts]",
+                                                s.label,
+                                                s.direction_str(),
+                                                lo,
+                                                hi,
+                                                s.temp_c.len()
+                                            );
+                                            if ui.selectable_value(&mut self.sample_idx, i, txt).clicked() {
+                                                self.apply_metadata_from_sample();
+                                                self.suggest_temp_ranges_from_sample();
+                                                self.processed = None;
+                                                self.fit_result = None;
+                                            }
+                                        }
+                                    });
+                            }
+
+                            ui.checkbox(
+                                &mut self.use_sample_scan_as_buffer,
+                                "Use another scan from sample as buffer / rescan",
+                            );
+                            if self.use_sample_scan_as_buffer && self.sample_scans.len() > 1 {
+                                let cur_lbl = self
+                                    .sample_scans
+                                    .get(self.buffer_from_sample_idx)
+                                    .map(|s| format!("{} {}", s.label, s.direction_str()))
+                                    .unwrap_or_default();
+                                egui::ComboBox::from_label("Rescan ref")
+                                    .width(200.0)
+                                    .selected_text(cur_lbl)
+                                    .show_ui(ui, |ui| {
+                                        for i in 0..self.sample_scans.len() {
+                                            if i == self.sample_idx {
+                                                continue;
+                                            }
+                                            let s = &self.sample_scans[i];
+                                            let txt = format!("{} {} ({} pts)", s.label, s.direction_str(), s.temp_c.len());
+                                            ui.selectable_value(&mut self.buffer_from_sample_idx, i, txt);
+                                        }
+                                    });
+                            } else if !self.buffer_scans.is_empty() {
+                                let cur_lbl = self
+                                    .buffer_scans
+                                    .get(self.buffer_idx)
+                                    .map(|s| format!("{} {} ({} pts)", s.label, s.direction_str(), s.temp_c.len()))
+                                    .unwrap_or_default();
+                                egui::ComboBox::from_label("Buffer scan")
+                                    .width(200.0)
+                                    .selected_text(cur_lbl)
+                                    .show_ui(ui, |ui| {
+                                        for i in 0..self.buffer_scans.len() {
+                                            let s = &self.buffer_scans[i];
+                                            let (lo, hi) = s.temp_bounds();
+                                            let txt = format!(
+                                                "{} {} [{:.0}–{:.0}°C, {} pts]",
+                                                s.label,
+                                                s.direction_str(),
+                                                lo,
+                                                hi,
+                                                s.temp_c.len()
+                                            );
+                                            ui.selectable_value(&mut self.buffer_idx, i, txt);
+                                        }
+                                    });
+                            }
+                        });
+
+                    ui.separator();
+
+                    // 2. Experimental Parameters
+                    egui::CollapsingHeader::new(egui::RichText::new("2. Experimental Parameters").strong())
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            egui::Grid::new("exp_params_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                                ui.label("MW [kDa]:");
+                                ui.add(egui::TextEdit::singleline(&mut self.mw_kda_str).desired_width(80.0));
+                                ui.end_row();
+                                ui.label("Cell vol. [mL]:");
+                                ui.add(egui::TextEdit::singleline(&mut self.vol_ml_str).desired_width(80.0));
+                                ui.end_row();
+                                ui.label("Conc. [mg/mL]:");
+                                ui.add(egui::TextEdit::singleline(&mut self.conc_mg_ml_str).desired_width(80.0));
+                                ui.end_row();
+                                ui.label("Rate [°C/min]:");
+                                ui.add(egui::TextEdit::singleline(&mut self.rate_c_min_str).desired_width(80.0));
+                                ui.end_row();
+                                ui.label("AA residues (N):");
+                                ui.add(egui::TextEdit::singleline(&mut self.num_residues_str).desired_width(80.0));
+                                ui.end_row();
+                                ui.label("Water q (ZB):");
+                                ui.add(egui::TextEdit::singleline(&mut self.q_water_str).desired_width(80.0));
+                                ui.end_row();
+                            });
+                            if ui.small_button("Reload metadata from .dsc").clicked() {
+                                self.apply_metadata_from_sample();
+                            }
+                        });
+
+                    ui.separator();
+
+                    // 3. Processing & Baseline
+                    egui::CollapsingHeader::new(egui::RichText::new("3. Range & Baseline").strong())
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("T range [°C]:");
+                                ui.add(egui::TextEdit::singleline(&mut self.t_min_str).desired_width(52.0));
+                                ui.label("–");
+                                ui.add(egui::TextEdit::singleline(&mut self.t_max_str).desired_width(52.0));
+                            });
+                            egui::ComboBox::from_label("Baseline")
+                                .width(190.0)
+                                .selected_text(self.baseline_method.label())
+                                .show_ui(ui, |ui| {
+                                    for m in BaselineMethod::ALL {
+                                        ui.selectable_value(&mut self.baseline_method, m, m.label());
+                                    }
+                                });
+                            if self.baseline_method != BaselineMethod::MinimumShift {
+                                ui.horizontal(|ui| {
+                                    ui.label("Pre:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.pre_t1_str).desired_width(48.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.pre_t2_str).desired_width(48.0));
+                                    if ui.selectable_label(self.pick_mode == PickMode::Pre, "Pick").clicked() {
+                                        self.pick_mode = PickMode::Pre;
+                                        self.pick_first_t = None;
+                                        self.active_tab = ViewTab::Baseline;
+                                        self.status_msg = "Click two points on Cp plot for PRE baseline range.".into();
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Post:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.post_t1_str).desired_width(48.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.post_t2_str).desired_width(48.0));
+                                    if ui.selectable_label(self.pick_mode == PickMode::Post, "Pick").clicked() {
+                                        self.pick_mode = PickMode::Post;
+                                        self.pick_first_t = None;
+                                        self.active_tab = ViewTab::Baseline;
+                                        self.status_msg = "Click two points on Cp plot for POST baseline range.".into();
+                                    }
+                                });
+                                if self.baseline_method == BaselineMethod::SigmoidalProgress {
+                                    ui.horizontal(|ui| {
+                                        ui.label("SG smooth window:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.sg_window_str).desired_width(48.0));
+                                    });
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.excl_enabled, "Exclude:");
+                                ui.add(egui::TextEdit::singleline(&mut self.excl_t1_str).desired_width(46.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.excl_t2_str).desired_width(46.0));
+                                if ui.selectable_label(self.pick_mode == PickMode::Exclude, "Pick").clicked() {
+                                    self.pick_mode = PickMode::Exclude;
+                                    self.pick_first_t = None;
+                                    self.active_tab = ViewTab::Fit;
+                                    self.status_msg = "Click two points on Peak plot to exclude artifact range.".into();
+                                }
+                            });
+                            if ui
+                                .add_sized([280.0, 26.0], egui::Button::new(egui::RichText::new("Process & Compute Baseline").strong()))
+                                .clicked()
+                            {
+                                self.run_processing(true);
+                            }
+                        });
+
+                    ui.separator();
+
+                    // 4. Model Fitting
+                    egui::CollapsingHeader::new(egui::RichText::new("4. Model Fitting").strong())
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let prev_kind = self.model_kind;
+                            egui::ComboBox::from_label("Model")
+                                .width(210.0)
+                                .selected_text(self.model_kind.label())
+                                .show_ui(ui, |ui| {
+                                    for k in ModelKind::ALL {
+                                        ui.selectable_value(&mut self.model_kind, k, k.label());
+                                    }
+                                });
+                            if self.model_kind != prev_kind {
+                                self.reset_model_fields_defaults();
+                            }
+                            ui.checkbox(&mut self.fast_fit, "Fast fit (≤1000 pts refinement)");
+
+                            let pnames = self.model_kind.param_names();
+                            if self.p0_strs.len() != pnames.len() {
+                                self.reset_model_fields_defaults();
+                            }
+                            egui::Grid::new("model_p0_grid").num_columns(4).spacing([4.0, 2.0]).show(ui, |ui| {
+                                ui.label(egui::RichText::new("Param").small().strong());
+                                ui.label(egui::RichText::new("p0").small().strong());
+                                ui.label(egui::RichText::new("min").small().strong());
+                                ui.label(egui::RichText::new("max").small().strong());
+                                ui.end_row();
+                                for (i, nm) in pnames.iter().enumerate() {
+                                    let short = nm.split(' ').next().unwrap_or(nm);
+                                    ui.label(egui::RichText::new(short).small());
+                                    ui.add(egui::TextEdit::singleline(&mut self.p0_strs[i]).desired_width(60.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.lo_strs[i]).desired_width(54.0));
+                                    ui.add(egui::TextEdit::singleline(&mut self.hi_strs[i]).desired_width(54.0));
+                                    ui.end_row();
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                if ui.button("Auto Guess").clicked() {
+                                    self.reset_model_fields_defaults();
+                                }
+                                if ui
+                                    .add_sized([130.0, 26.0], egui::Button::new(egui::RichText::new("Fit Model!").strong()))
+                                    .clicked()
+                                {
+                                    self.run_fit();
+                                }
+                            });
+                            if ui.button("Add Current Result to Table").clicked() {
+                                self.add_current_to_table();
+                            }
+                        });
+
+                    ui.separator();
+
+                    // 5. Export & Session
+                    egui::CollapsingHeader::new(egui::RichText::new("5. Export & Session").strong())
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("Save Report (CSV)").clicked() {
+                                    self.export_report();
+                                }
+                                if ui.button("Export Table").clicked() {
+                                    self.export_table_csv();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Save Session").clicked() {
+                                    self.save_session_dialog();
+                                }
+                                if ui.button("Load Session").clicked() {
+                                    self.load_session_dialog();
+                                }
+                            });
+                        });
+                });
+            });
+
+        // Right main panel with tabs + thermodynamic summary bar
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.active_tab, ViewTab::Raw, "1. Raw / Buffer");
+                ui.selectable_value(&mut self.active_tab, ViewTab::Baseline, "2. Cp & Baseline");
+                ui.selectable_value(&mut self.active_tab, ViewTab::Fit, "3. Peak & Fit");
+                ui.selectable_value(&mut self.active_tab, ViewTab::Gibbs, "4. ΔG(T)");
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ViewTab::Table,
+                    format!("5. Results ({})", self.results_table.len()),
+                );
+            });
+            ui.separator();
+
+            // Thermodynamic summary banner
+            if let Some(ref proc_data) = self.processed {
+                let th = &proc_data.thermo;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("Tm = {:.2} °C", th.tm_c)).strong());
+                    ui.separator();
+                    ui.label(format!("ΔH_cal = {:.2} kJ/mol", th.delta_h_cal_j_mol / 1000.0));
+                    ui.separator();
+                    ui.label(format!("ΔH_vH = {:.2} kJ/mol", th.delta_h_vh_j_mol / 1000.0));
+                    ui.separator();
+                    ui.label(format!("CU = {:.3}", th.cooperativity_ratio));
+                    ui.separator();
+                    ui.label(format!("ΔCp = {:.2} kJ/(mol·K)", th.delta_cp_j_molk / 1000.0));
+                    ui.separator();
+                    ui.label(format!("ΔS(Tm) = {:.1} J/(mol·K)", th.delta_s_tm_j_molk));
+                    if let Some(tc) = th.t_cold_c {
+                        ui.separator();
+                        ui.label(format!("T_cold ≈ {:.1} °C", tc));
+                    }
+                });
+                ui.separator();
+            }
+
+            let mut clicked_temp: Option<f64> = None;
+
+            match self.active_tab {
+                ViewTab::Raw => {
+                    let mut p = Plot::new("raw_plot")
+                        .legend(Legend::default())
+                        .x_axis_label("Temperature (°C)")
+                        .y_axis_label(format!("Signal ({})", self.sample_signal_unit.short()));
+                    if self.reset_plots {
+                        p = p.reset();
+                    }
+                    p.show(ui, |plot_ui| {
+                        if let Some(s) = self.current_sample() {
+                            let pts: PlotPoints = downsample_lttb(&s.temp_c, &s.signal, MAX_PLOT_POINTS).into();
+                            plot_ui.line(Line::new(pts).name(format!("Sample: {}", s.label)).width(1.6_f32));
+                        }
+                        if let Some(b) = self.current_buffer() {
+                            let pts: PlotPoints = downsample_lttb(&b.temp_c, &b.signal, MAX_PLOT_POINTS).into();
+                            plot_ui.line(
+                                Line::new(pts)
+                                    .name(format!("Buffer: {}", b.label))
+                                    .style(LineStyle::Dashed { length: 5.0 })
+                                    .width(1.3_f32),
+                            );
+                        }
+                        if let Some(ref pd) = self.processed {
+                            let pts: PlotPoints = downsample_lttb(&pd.temp_sub, &pd.sig_sub, MAX_PLOT_POINTS).into();
+                            plot_ui.line(Line::new(pts).name("Sample − Buffer").width(1.8_f32));
+                        }
+                    });
+                }
+                ViewTab::Baseline => {
+                    let mut p = Plot::new("baseline_plot")
+                        .legend(Legend::default())
+                        .x_axis_label("Temperature (°C)")
+                        .y_axis_label("Cp [J/(mol·K)]");
+                    if self.reset_plots {
+                        p = p.reset();
+                    }
+                    let resp = p.show(ui, |plot_ui| {
+                        if let Some(ref pd) = self.processed {
+                            let cp_pts: PlotPoints =
+                                downsample_lttb(&pd.temp_cp, &pd.cp_molar, MAX_PLOT_POINTS).into();
+                            plot_ui.line(Line::new(cp_pts).name("Molar Cp").width(1.6_f32));
+
+                            let bl_pts: PlotPoints =
+                                downsample_lttb(&pd.temp_cp, &pd.baseline, MAX_PLOT_POINTS).into();
+                            plot_ui.line(
+                                Line::new(bl_pts)
+                                    .name("Baseline")
+                                    .width(1.8_f32)
+                                    .color(egui::Color32::from_rgb(244, 162, 97)),
+                            );
+                            if self.baseline_method != BaselineMethod::MinimumShift {
+                                let pre_pts: PlotPoints =
+                                    downsample_lttb(&pd.temp_cp, &pd.pre_line, 200).into();
+                                let post_pts: PlotPoints =
+                                    downsample_lttb(&pd.temp_cp, &pd.post_line, 200).into();
+                                plot_ui.line(
+                                    Line::new(pre_pts)
+                                        .name("Pre fit")
+                                        .style(LineStyle::Dashed { length: 4.0 })
+                                        .width(1.0_f32),
+                                );
+                                plot_ui.line(
+                                    Line::new(post_pts)
+                                        .name("Post fit")
+                                        .style(LineStyle::Dashed { length: 4.0 })
+                                        .width(1.0_f32),
+                                );
+                                for s in [&self.pre_t1_str, &self.pre_t2_str] {
+                                    if let Ok(x) = s.trim().parse::<f64>() {
+                                        plot_ui.vline(VLine::new(x).color(egui::Color32::from_rgba_unmultiplied(80, 200, 120, 160)));
+                                    }
+                                }
+                                for s in [&self.post_t1_str, &self.post_t2_str] {
+                                    if let Ok(x) = s.trim().parse::<f64>() {
+                                        plot_ui.vline(VLine::new(x).color(egui::Color32::from_rgba_unmultiplied(230, 120, 120, 160)));
+                                    }
+                                }
+                            }
+                        }
+                        if self.pick_mode != PickMode::None && plot_ui.response().clicked() {
+                            if let Some(pos) = plot_ui.pointer_coordinate() {
+                                clicked_temp = Some(pos.x);
+                            }
+                        }
+                    });
+                    let _ = resp;
+                }
+                ViewTab::Fit => {
+                    let avail = ui.available_size();
+                    let main_h = (avail.y * 0.62).max(200.0);
+                    let res_h = (avail.y * 0.24).max(110.0);
+
+                    ui.allocate_ui(egui::vec2(avail.x, main_h), |ui| {
+                        let mut p = Plot::new("fit_plot")
+                            .legend(Legend::default())
+                            .x_axis_label("Temperature (°C)")
+                            .y_axis_label("Cp_excess [J/(mol·K)]");
+                        if self.reset_plots {
+                            p = p.reset();
+                        }
+                        p.show(ui, |plot_ui| {
+                            if let Some(ref pd) = self.processed {
+                                let obs_pts: PlotPoints =
+                                    downsample_lttb(&pd.temp_cp, &pd.cp_excess, MAX_PLOT_POINTS).into();
+                                plot_ui.line(Line::new(obs_pts).name("Cp_ex (obs)").width(1.5_f32));
+                                if self.excl_enabled {
+                                    for s in [&self.excl_t1_str, &self.excl_t2_str] {
+                                        if let Ok(x) = s.trim().parse::<f64>() {
+                                            plot_ui.vline(VLine::new(x).color(egui::Color32::from_rgb(230, 80, 80)));
+                                        }
+                                    }
+                                }
+                                if let Some(ref fr) = self.fit_result {
+                                    let fit_pts: PlotPoints =
+                                        downsample_lttb(&pd.temp_cp, &fr.curve_full, MAX_PLOT_POINTS).into();
+                                    plot_ui.line(
+                                        Line::new(fit_pts)
+                                            .name(format!("Fit: {} (R²={:.5})", fr.kind.label(), fr.r_squared))
+                                            .color(egui::Color32::from_rgb(231, 111, 81))
+                                            .width(2.0_f32),
+                                    );
+                                    for (nm, comp) in &fr.components_full {
+                                        let c_pts: PlotPoints =
+                                            downsample_lttb(&pd.temp_cp, comp, MAX_PLOT_POINTS).into();
+                                        plot_ui.line(
+                                            Line::new(c_pts)
+                                                .name(nm)
+                                                .style(LineStyle::Dashed { length: 5.0 })
+                                                .width(1.3_f32),
+                                        );
+                                    }
+                                }
+                            }
+                            if self.pick_mode != PickMode::None && plot_ui.response().clicked() {
+                                if let Some(pos) = plot_ui.pointer_coordinate() {
+                                    clicked_temp = Some(pos.x);
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.allocate_ui(egui::vec2(avail.x, res_h), |ui| {
+                        Plot::new("residuals_plot")
+                            .x_axis_label("Temperature (°C)")
+                            .y_axis_label("Residual")
+                            .show(ui, |plot_ui| {
+                                plot_ui.hline(HLine::new(0.0).color(egui::Color32::from_gray(120)));
+                                if let (Some(ref pd), Some(ref fr)) = (&self.processed, &self.fit_result) {
+                                    let r_pts: PlotPoints =
+                                        downsample_lttb(&pd.temp_cp, &fr.residuals_full, MAX_PLOT_POINTS).into();
+                                    plot_ui.line(
+                                        Line::new(r_pts)
+                                            .name("Obs − Fit")
+                                            .color(egui::Color32::from_rgb(42, 157, 143))
+                                            .width(1.2_f32),
+                                    );
+                                }
+                            });
+                    });
+
+                    if let Some(ref fr) = self.fit_result {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(format!("R² = {:.6}", fr.r_squared)).strong());
+                            ui.label(format!("RMSE = {:.1} J/(mol·K)", fr.rmse));
+                            ui.label(format!("χ²_red = {:.2}", fr.reduced_chi2));
+                            for i in 0..fr.params.len() {
+                                ui.separator();
+                                let se = fr.std_errors[i]
+                                    .map(|e| format!(" ± {e:.3}"))
+                                    .unwrap_or_default();
+                                ui.label(format!("{}: {:.3}{}", fr.param_names[i], fr.params[i], se));
+                            }
+                        });
+                    }
+                }
+                ViewTab::Gibbs => {
+                    let mut p = Plot::new("gibbs_plot")
+                        .legend(Legend::default())
+                        .x_axis_label("Temperature (°C)")
+                        .y_axis_label("ΔG(T) [kJ/mol]");
+                    if self.reset_plots {
+                        p = p.reset();
+                    }
+                    p.show(ui, |plot_ui| {
+                        plot_ui.hline(HLine::new(0.0).color(egui::Color32::from_gray(140)));
+                        if let Some(ref pd) = self.processed {
+                            let th = &pd.thermo;
+                            let t_lo = th.t_cold_c.map(|tc| tc - 15.0).unwrap_or(-20.0).min(0.0);
+                            let t_hi = th.tm_c + 20.0;
+                            let pts: PlotPoints = (0..300)
+                                .map(|i| {
+                                    let t = t_lo + (t_hi - t_lo) * (i as f64) / 299.0;
+                                    let dg = gibbs_helmholtz(t, th.tm_c, th.delta_h_cal_j_mol, th.delta_cp_j_molk) / 1000.0;
+                                    [t, dg]
+                                })
+                                .collect();
+                            plot_ui.line(Line::new(pts).name("ΔG(T) Gibbs–Helmholtz").width(2.0_f32));
+                            plot_ui.vline(VLine::new(th.tm_c).color(egui::Color32::from_rgb(231, 111, 81)));
+                            if let Some(tc) = th.t_cold_c {
+                                plot_ui.vline(VLine::new(tc).color(egui::Color32::from_rgb(69, 123, 157)));
+                            }
+                        }
+                    });
+                }
+                ViewTab::Table => {
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        if self.results_table.is_empty() {
+                            ui.label("No entries yet. Click 'Add Current Result to Table' in the left panel.");
+                        } else {
+                            let mut remove_idx: Option<usize> = None;
+                            egui::Grid::new("results_table_grid")
+                                .striped(true)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    for h in [
+                                        "Sample",
+                                        "Model",
+                                        "Tm [°C]",
+                                        "ΔH_cal",
+                                        "ΔH_vH",
+                                        "CU",
+                                        "ΔCp",
+                                        "ΔS(Tm)",
+                                        "R²",
+                                        "Parameters",
+                                        "",
+                                    ] {
+                                        ui.label(egui::RichText::new(h).strong());
+                                    }
+                                    ui.end_row();
+                                    for (idx, r) in self.results_table.iter().enumerate() {
+                                        ui.label(&r.label);
+                                        ui.label(&r.model);
+                                        ui.label(format!("{:.2}", r.tm_c));
+                                        ui.label(format!("{:.1}", r.dh_cal_kj));
+                                        ui.label(format!("{:.1}", r.dh_vh_kj));
+                                        ui.label(format!("{:.3}", r.cu_ratio));
+                                        ui.label(format!("{:.2}", r.delta_cp_kj));
+                                        ui.label(format!("{:.1}", r.delta_s_tm_j));
+                                        ui.label(if r.r_squared.is_finite() {
+                                            format!("{:.5}", r.r_squared)
+                                        } else {
+                                            "—".into()
+                                        });
+                                        ui.label(&r.params_summary);
+                                        if ui.small_button("×").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            if let Some(i) = remove_idx {
+                                self.results_table.remove(i);
+                            }
+                        }
+                    });
+                }
+            }
+
+            if let Some(t) = clicked_temp {
+                self.handle_pick_click(t);
+            }
+            self.reset_plots = false;
+        });
+    }
+}
+
+fn run_verify_cli(dir: &Path) -> Result<(), String> {
+    let mut dsc_paths = Vec::new();
+    fn visit(p: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    visit(&path, out);
+                } else if path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("dsc"))
+                    .unwrap_or(false)
+                {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    visit(dir, &mut dsc_paths);
+    dsc_paths.sort();
+
+    let t0 = Instant::now();
+    let mut ok = 0usize;
+    let mut fail = Vec::new();
+    let mut total_pts = 0usize;
+    for p in &dsc_paths {
+        match readers::dsc_nrbf::read_nano_dsc(p) {
+            Ok(scans) => {
+                ok += 1;
+                total_pts += scans.iter().map(|s| s.temp_c.len()).sum::<usize>();
+            }
+            Err(e) => fail.push((p.display().to_string(), e)),
+        }
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    println!(
+        "Rust .dsc batch test: {ok}/{} files OK ({total_pts} total data points) in {elapsed:.2} s ({:.1} ms/file)",
+        dsc_paths.len(),
+        (elapsed * 1000.0) / (dsc_paths.len().max(1) as f64)
+    );
+    for (p, e) in fail.iter().take(10) {
+        println!("  FAIL {p}: {e}");
+    }
+    if !fail.is_empty() {
+        return Err(format!("{} files failed", fail.len()));
+    }
+
+    // End-to-end thermodynamic check on lysozyme + water if present
+    let w_path = dir.join("20201124-woda.dsc");
+    let l_path = dir.join("20201125-lizozym-woda.dsc");
+    if w_path.exists() && l_path.exists() {
+        let water = readers::dsc_nrbf::read_nano_dsc(&w_path)?;
+        let lys = readers::dsc_nrbf::read_nano_dsc(&l_path)?;
+        let cfg = BaselineConfig {
+            method: BaselineMethod::SigmoidalProgress,
+            pre_range: (45.0, 60.0),
+            post_range: (82.0, 88.0),
+            sg_window: 51,
+        };
+        let proc1 = process_scan(
+            &lys[0],
+            Some(&water[6]),
+            SignalUnit::MicroWatt,
+            14.307,
+            0.300,
+            1.0,
+            1.0,
+            40.0,
+            89.0,
+            &cfg,
+        )?;
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let (p0, lo, hi) = default_guess_and_bounds(ModelKind::TwoState, &proc1.temp_cp, &proc1.cp_excess, &ctx);
+        let fit1 = fit_model(ModelKind::TwoState, &proc1.temp_cp, &proc1.cp_excess, None, &p0, &lo, &hi, &ctx, true)?;
+        println!(
+            "Lysozyme scan 1: Tm={:.2} C, dH_cal={:.1} kJ/mol, dH_vH={:.1} kJ/mol, CU={:.3}, dCp={:.2} kJ/(mol*K), Fit dH={:.1} kJ/mol Tm={:.2} C R2={:.5}",
+            proc1.thermo.tm_c,
+            proc1.thermo.delta_h_cal_j_mol / 1000.0,
+            proc1.thermo.delta_h_vh_j_mol / 1000.0,
+            proc1.thermo.cooperativity_ratio,
+            proc1.thermo.delta_cp_j_molk / 1000.0,
+            fit1.params[0],
+            fit1.params[1],
+            fit1.r_squared
+        );
+        // Rescan deconvolution check (step 2 = second heating scan)
+        if lys.len() >= 3 {
+            let proc2 = process_scan(
+                &lys[2],
+                Some(&water[6]),
+                SignalUnit::MicroWatt,
+                14.307,
+                0.300,
+                1.0,
+                1.0,
+                40.0,
+                89.0,
+                &cfg,
+            )?;
+            let (p0_2, lo_2, hi_2) = default_guess_and_bounds(ModelKind::MultiTwoState2, &proc2.temp_cp, &proc2.cp_excess, &ctx);
+            let fit2 = fit_model(ModelKind::MultiTwoState2, &proc2.temp_cp, &proc2.cp_excess, None, &p0_2, &lo_2, &hi_2, &ctx, true)?;
+            println!(
+                "Lysozyme rescan (2x Two-State): Tm1={:.2} C (dH1={:.1}), Tm2={:.2} C (dH2={:.1}), R2={:.5}",
+                fit2.params[1], fit2.params[0], fit2.params[3], fit2.params[2], fit2.r_squared
+            );
+        }
+    }
+    Ok(())
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() >= 3 && args[1] == "--verify-dir" {
+        match run_verify_cli(Path::new(&args[2])) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("Verification failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1360.0, 840.0])
+            .with_title("DSC Toolbox 2.0 — Calorimetry Analyzer"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "DSC Toolbox 2.0",
+        options,
+        Box::new(|_cc| Ok(Box::new(DscApp::default()))),
+    )
+}

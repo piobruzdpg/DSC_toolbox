@@ -1,0 +1,795 @@
+//! Thermodynamic and kinetic denaturation models + bounded Levenberg–Marquardt solver.
+
+use nalgebra::{DMatrix, DVector};
+use serde::{Deserialize, Serialize};
+
+use crate::processing::{cumulative_trapezoid, R_SI};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelKind {
+    TwoState,
+    TwoStateDeltaCp,
+    MultiTwoState2,
+    MultiTwoState3,
+    Irreversible,
+    LumryEyring,
+    ZimmBragg,
+}
+
+impl ModelKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelKind::TwoState => "Two-State Equilibrium (N ⇌ U)",
+            ModelKind::TwoStateDeltaCp => "Two-State with ΔCp (N ⇌ U, ΔCp)",
+            ModelKind::MultiTwoState2 => "Deconvolution: 2 × Two-State",
+            ModelKind::MultiTwoState3 => "Deconvolution: 3 × Two-State",
+            ModelKind::Irreversible => "Irreversible Kinetic (N → D)",
+            ModelKind::LumryEyring => "Lumry–Eyring (N ⇌ U → D)",
+            ModelKind::ZimmBragg => "Zimm–Bragg (in water)",
+        }
+    }
+
+    pub fn param_names(self) -> &'static [&'static str] {
+        match self {
+            ModelKind::TwoState => &["ΔH [kJ/mol]", "Tm [°C]"],
+            ModelKind::TwoStateDeltaCp => &["ΔH₀ [kJ/mol]", "Tm [°C]", "ΔCp [kJ/(mol·K)]"],
+            ModelKind::MultiTwoState2 => &["ΔH₁ [kJ/mol]", "Tm₁ [°C]", "ΔH₂ [kJ/mol]", "Tm₂ [°C]"],
+            ModelKind::MultiTwoState3 => &[
+                "ΔH₁ [kJ/mol]",
+                "Tm₁ [°C]",
+                "ΔH₂ [kJ/mol]",
+                "Tm₂ [°C]",
+                "ΔH₃ [kJ/mol]",
+                "Tm₃ [°C]",
+            ],
+            ModelKind::Irreversible => &["ΔH [kJ/mol]", "Ea [kJ/mol]", "T* [°C]"],
+            ModelKind::LumryEyring => &["ΔH [kJ/mol]", "Tm [°C]", "Ea [kJ/mol]", "T* [°C]"],
+            ModelKind::ZimmBragg => &["t₀ [K]", "h [kJ/mol]", "h_ps [kJ/mol]", "Q (1/σ)"],
+        }
+    }
+
+    pub const ALL: [ModelKind; 7] = [
+        ModelKind::TwoState,
+        ModelKind::TwoStateDeltaCp,
+        ModelKind::MultiTwoState2,
+        ModelKind::MultiTwoState3,
+        ModelKind::Irreversible,
+        ModelKind::LumryEyring,
+        ModelKind::ZimmBragg,
+    ];
+}
+
+#[derive(Debug, Clone)]
+pub struct FitContext {
+    pub rate_c_min: f64,
+    pub num_residues: usize,
+    pub q_water: f64, // Default 16.0 as in Zimm–Bragg reference script
+}
+
+#[derive(Debug, Clone)]
+pub struct FitResult {
+    pub kind: ModelKind,
+    pub param_names: Vec<String>,
+    pub params: Vec<f64>, // Display units (kJ/mol, °C, K, dimensionless)
+    pub std_errors: Vec<Option<f64>>,
+    pub r_squared: f64,
+    pub rmse: f64,
+    pub reduced_chi2: f64,
+    pub iterations: usize,
+    pub n_points_used: usize,
+    pub curve_full: Vec<f64>,
+    pub residuals_full: Vec<f64>,
+    pub components_full: Vec<(String, Vec<f64>)>,
+}
+
+#[inline]
+fn safe_exp(x: f64) -> f64 {
+    x.clamp(-500.0, 500.0).exp()
+}
+
+/// Overflow-safe K / (1 + K)^2 where K = exp(u).
+#[inline]
+fn k_over_1pk_sq(u: f64) -> f64 {
+    let e = (-u.abs()).exp();
+    e / ((1.0 + e) * (1.0 + e))
+}
+
+/// Overflow-safe K / (1 + K) where K = exp(u).
+#[inline]
+fn logistic(u: f64) -> f64 {
+    if u >= 0.0 {
+        let e = (-u).exp();
+        1.0 / (1.0 + e)
+    } else {
+        let e = u.exp();
+        e / (1.0 + e)
+    }
+}
+
+/// Model 1: Two-state equilibrium N ⇌ U (constant baseline subtracted).
+/// Params: [dH_kJ_mol, Tm_C]
+pub fn eval_two_state(t_c: &[f64], dh_kj: f64, tm_c: f64) -> Vec<f64> {
+    let dh = dh_kj * 1000.0;
+    let tm_k = tm_c + 273.15;
+    t_c.iter()
+        .map(|&tc| {
+            let t_k = (tc + 273.15).max(1.0);
+            let u = (dh / R_SI) * (1.0 / tm_k - 1.0 / t_k);
+            (dh * dh) / (R_SI * t_k * t_k) * k_over_1pk_sq(u)
+        })
+        .collect()
+}
+
+/// Model 2: Two-state equilibrium N ⇌ U with heat capacity change ΔCp.
+/// Params: [dH0_kJ_mol, Tm_C, dCp_kJ_molK]
+/// Note: returns excess unfolding transition + ΔCp * f_U(T) baseline shift.
+pub fn eval_two_state_dcp(t_c: &[f64], dh0_kj: f64, tm_c: f64, dcp_kj: f64) -> Vec<f64> {
+    let dh0 = dh0_kj * 1000.0;
+    let dcp = dcp_kj * 1000.0;
+    let tm_k = (tm_c + 273.15).max(1.0);
+    t_c.iter()
+        .map(|&tc| {
+            let t_k = (tc + 273.15).max(1.0);
+            let dh_t = dh0 + dcp * (t_k - tm_k);
+            let dg_t = dh0 * (1.0 - t_k / tm_k) + dcp * (t_k - tm_k - t_k * (t_k / tm_k).ln());
+            let u = -dg_t / (R_SI * t_k);
+            let peak = (dh_t * dh_t) / (R_SI * t_k * t_k) * k_over_1pk_sq(u);
+            let f_u = logistic(u);
+            peak + dcp * f_u
+        })
+        .collect()
+}
+
+/// Model 3/4: Sum of N independent two-state transitions.
+pub fn eval_multi_two_state(t_c: &[f64], params: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; t_c.len()];
+    for pair in params.chunks_exact(2) {
+        let comp = eval_two_state(t_c, pair[0], pair[1]);
+        for (o, c) in out.iter_mut().zip(comp.iter()) {
+            *o += *c;
+        }
+    }
+    out
+}
+
+/// Model 5: Irreversible first-order kinetic model N → D.
+/// Params: [dH_kJ_mol, Ea_kJ_mol, Tstar_C]
+pub fn eval_irreversible(t_c: &[f64], dh_kj: f64, ea_kj: f64, tstar_c: f64, rate_c_min: f64) -> Vec<f64> {
+    let dh = dh_kj * 1000.0;
+    let ea = ea_kj * 1000.0;
+    let ta_k = (tstar_c + 273.15).max(1.0);
+    let v_k_s = (rate_c_min / 60.0).max(1e-6);
+
+    let t_k: Vec<f64> = t_c.iter().map(|&tc| (tc + 273.15).max(1.0)).collect();
+    let k: Vec<f64> = t_k
+        .iter()
+        .map(|&tk| safe_exp((-ea / R_SI) * (1.0 / tk - 1.0 / ta_k)))
+        .collect();
+    let integ = cumulative_trapezoid(&t_k, &k);
+
+    (0..t_c.len())
+        .map(|i| (k[i] / v_k_s) * dh * safe_exp((-1.0 / v_k_s) * integ[i]))
+        .collect()
+}
+
+/// Model 6: Lumry–Eyring model N ⇌ U → D.
+/// Params: [dH_kJ_mol, Tm_C, Ea_kJ_mol, Tstar_C]
+pub fn eval_lumry_eyring(
+    t_c: &[f64],
+    dh_kj: f64,
+    tm_c: f64,
+    ea_kj: f64,
+    tstar_c: f64,
+    rate_c_min: f64,
+) -> Vec<f64> {
+    let dh = dh_kj * 1000.0;
+    let ea = ea_kj * 1000.0;
+    let tm_k = (tm_c + 273.15).max(1.0);
+    let ta_k = (tstar_c + 273.15).max(1.0);
+    let v_k_s = (rate_c_min / 60.0).max(1e-6);
+
+    let t_k: Vec<f64> = t_c.iter().map(|&tc| (tc + 273.15).max(1.0)).collect();
+    let u_eq: Vec<f64> = t_k
+        .iter()
+        .map(|&tk| (-dh / R_SI) * (1.0 / tk - 1.0 / tm_k))
+        .collect();
+    let k_rate: Vec<f64> = t_k
+        .iter()
+        .map(|&tk| safe_exp((-ea / R_SI) * (1.0 / tk - 1.0 / ta_k)))
+        .collect();
+    let kkk: Vec<f64> = (0..t_k.len())
+        .map(|i| logistic(u_eq[i]) * k_rate[i])
+        .collect();
+    let integ = cumulative_trapezoid(&t_k, &kkk);
+
+    (0..t_k.len())
+        .map(|i| {
+            let tk = t_k[i];
+            let frac_term = k_over_1pk_sq(u_eq[i]);
+            frac_term * dh * ((k_rate[i] / v_k_s) + dh / (R_SI * tk * tk))
+                * safe_exp((-1.0 / v_k_s) * integ[i])
+        })
+        .collect()
+}
+
+/// Zimm–Bragg model in water (per repeat unit), matching `Zimm–Bragg model/fitting-data.py`.
+/// Reference parameters: t0 [K], h [J/mol], h_ps [J/mol], Q = 1/sigma, q = 16.
+#[inline]
+fn zb_s(t_k: f64, t0_k: f64, h: f64, h_ps: f64, q_big: f64, q_water: f64) -> f64 {
+    let dt = t_k - t0_k;
+    if dt.abs() < 1e-6 {
+        return 0.0;
+    }
+    let e_h = safe_exp(-(h / R_SI) / dt);
+    let e_p = safe_exp((h_ps / R_SI) / dt);
+    let inner = e_h + (e_p * e_h - e_h) / q_water;
+    let inner_safe = inner.max(1e-30);
+    (1.0 / q_big.max(1e-6)) * ((inner_safe * inner_safe).recip() - 1.0)
+}
+
+#[inline]
+fn zb_theta(t_k: f64, t0_k: f64, h: f64, h_ps: f64, q_big: f64, q_water: f64) -> f64 {
+    let sigma = 1.0 / q_big.max(1e-6);
+    let s = zb_s(t_k, t0_k, h, h_ps, q_big, q_water);
+    let disc = ((1.0 - s) * (1.0 - s) + 4.0 * sigma * s).max(1e-30).sqrt();
+    ((s + sigma) / (1.0 + s + disc)) * (1.0 + (2.0 * sigma - 1.0 + s) / disc)
+}
+
+#[inline]
+fn zb_u1(t_k: f64, t0_k: f64, h_ps: f64, q_water: f64) -> f64 {
+    let dt = t_k - t0_k;
+    if dt.abs() < 1e-6 {
+        return 0.0;
+    }
+    let e = safe_exp(h_ps / (R_SI * dt));
+    e / (e + q_water - 1.0)
+}
+
+/// Evaluate Zimm–Bragg molar excess heat capacity [J/(mol·K)] for a protein of `n_res` residues.
+/// Params: [t0_K, h_kJ_mol, h_ps_kJ_mol, Q]
+pub fn eval_zimm_bragg_molar(
+    t_c: &[f64],
+    t0_k: f64,
+    h_kj: f64,
+    h_ps_kj: f64,
+    q_big: f64,
+    n_res: usize,
+    q_water: f64,
+) -> Vec<f64> {
+    let h = h_kj * 1000.0;
+    let h_ps = h_ps_kj * 1000.0;
+    let eps = 1e-3_f64;
+    let scale = (n_res.max(1)) as f64;
+
+    t_c.iter()
+        .map(|&tc| {
+            let tk = tc + 273.15;
+            if tk <= t0_k + 0.05 {
+                return 0.0;
+            }
+            let th = zb_theta(tk, t0_k, h, h_ps, q_big, q_water);
+            let th_p = zb_theta(tk + eps, t0_k, h, h_ps, q_big, q_water);
+            let th_m = zb_theta((tk - eps).max(t0_k + 1e-3), t0_k, h, h_ps, q_big, q_water);
+            let dt_span = (tk + eps) - (tk - eps).max(t0_k + 1e-3);
+            let dth_dt = (th_p - th_m) / dt_span;
+
+            let u1 = zb_u1(tk, t0_k, h_ps, q_water);
+            let u1_p = zb_u1(tk + eps, t0_k, h_ps, q_water);
+            let u1_m = zb_u1((tk - eps).max(t0_k + 1e-3), t0_k, h_ps, q_water);
+            let du1_dt = (u1_p - u1_m) / dt_span;
+
+            let cp_res = -2.0 * h * dth_dt - 2.0 * h_ps * du1_dt * (1.0 - th)
+                + 2.0 * h_ps * u1 * dth_dt;
+            if cp_res.is_finite() {
+                cp_res * scale
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+pub fn eval_model(kind: ModelKind, t_c: &[f64], params: &[f64], ctx: &FitContext) -> Vec<f64> {
+    match kind {
+        ModelKind::TwoState => eval_two_state(t_c, params[0], params[1]),
+        ModelKind::TwoStateDeltaCp => eval_two_state_dcp(t_c, params[0], params[1], params[2]),
+        ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3 => eval_multi_two_state(t_c, params),
+        ModelKind::Irreversible => {
+            eval_irreversible(t_c, params[0], params[1], params[2], ctx.rate_c_min)
+        }
+        ModelKind::LumryEyring => eval_lumry_eyring(
+            t_c,
+            params[0],
+            params[1],
+            params[2],
+            params[3],
+            ctx.rate_c_min,
+        ),
+        ModelKind::ZimmBragg => eval_zimm_bragg_molar(
+            t_c,
+            params[0],
+            params[1],
+            params[2],
+            params[3],
+            ctx.num_residues,
+            ctx.q_water,
+        ),
+    }
+}
+
+pub fn default_guess_and_bounds(
+    kind: ModelKind,
+    t_c: &[f64],
+    cp_ex: &[f64],
+    ctx: &FitContext,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let t_min = t_c.iter().copied().fold(f64::INFINITY, f64::min);
+    let t_max = t_c.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let tm_idx = cp_ex
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let tm_guess = t_c.get(tm_idx).copied().unwrap_or(65.0);
+    let cp_max = cp_ex.get(tm_idx).copied().unwrap_or(50_000.0).max(1000.0);
+    let area_kj = (crate::processing::trapz(t_c, cp_ex) / 1000.0).max(50.0);
+    let dh_est = area_kj.clamp(80.0, 2000.0);
+    let _ = cp_max;
+
+    match kind {
+        ModelKind::TwoState => (
+            vec![dh_est, tm_guess],
+            vec![10.0, t_min - 5.0],
+            vec![5000.0, t_max + 5.0],
+        ),
+        ModelKind::TwoStateDeltaCp => (
+            vec![dh_est, tm_guess, 5.0],
+            vec![10.0, t_min - 5.0, -50.0],
+            vec![5000.0, t_max + 5.0, 100.0],
+        ),
+        ModelKind::MultiTwoState2 => {
+            let span = (t_max - t_min).max(10.0);
+            let t1 = (tm_guess - span * 0.15).clamp(t_min + 1.0, t_max - 2.0);
+            let t2 = (tm_guess + span * 0.05).clamp(t1 + 1.0, t_max - 1.0);
+            (
+                vec![dh_est * 0.35, t1, dh_est * 0.65, t2],
+                vec![5.0, t_min - 2.0, 5.0, t_min - 2.0],
+                vec![5000.0, t_max + 5.0, 5000.0, t_max + 5.0],
+            )
+        }
+        ModelKind::MultiTwoState3 => {
+            let span = (t_max - t_min).max(15.0);
+            let t1 = (tm_guess - span * 0.22).clamp(t_min + 1.0, t_max - 4.0);
+            let t2 = tm_guess.clamp(t1 + 1.0, t_max - 2.0);
+            let t3 = (tm_guess + span * 0.14).clamp(t2 + 1.0, t_max - 1.0);
+            (
+                vec![dh_est * 0.25, t1, dh_est * 0.50, t2, dh_est * 0.25, t3],
+                vec![5.0, t_min - 2.0, 5.0, t_min - 2.0, 5.0, t_min - 2.0],
+                vec![5000.0, t_max + 5.0, 5000.0, t_max + 5.0, 5000.0, t_max + 5.0],
+            )
+        }
+        ModelKind::Irreversible => (
+            vec![dh_est, 400.0, tm_guess],
+            vec![10.0, 20.0, t_min - 5.0],
+            vec![5000.0, 3000.0, t_max + 15.0],
+        ),
+        ModelKind::LumryEyring => (
+            vec![dh_est, tm_guess, 400.0, tm_guess + 5.0],
+            vec![10.0, t_min - 5.0, 20.0, t_min - 5.0],
+            vec![5000.0, t_max + 10.0, 3000.0, t_max + 25.0],
+        ),
+        ModelKind::ZimmBragg => {
+            let _ = ctx;
+            let t0_guess = (t_min + 273.15 - 1.0).max(200.0);
+            (
+                vec![t0_guess, 1.5, 4.5, 2500.0],
+                vec![150.0, 0.05, 0.1, 10.0],
+                vec![(t_min + 273.15 - 0.1).max(201.0), 50.0, 50.0, 1e7],
+            )
+        }
+    }
+}
+
+fn uniform_subsample(t: &[f64], y: &[f64], max_pts: usize) -> (Vec<f64>, Vec<f64>) {
+    let n = t.len().min(y.len());
+    if max_pts == 0 || n <= max_pts {
+        return (t[..n].to_vec(), y[..n].to_vec());
+    }
+    let mut tx = Vec::with_capacity(max_pts);
+    let mut ty = Vec::with_capacity(max_pts);
+    for i in 0..max_pts {
+        let idx = (i * (n - 1)) / (max_pts - 1);
+        tx.push(t[idx]);
+        ty.push(y[idx]);
+    }
+    (tx, ty)
+}
+
+fn bounded_lm(
+    kind: ModelKind,
+    t: &[f64],
+    y: &[f64],
+    p0: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+    ctx: &FitContext,
+    max_iter: usize,
+) -> (Vec<f64>, Option<DMatrix<f64>>, usize) {
+    let m = p0.len();
+    let n = t.len();
+    let clamp_vec = |v: &mut [f64]| {
+        for i in 0..m {
+            let lo = lower[i];
+            let hi = upper[i].max(lo + 1e-9);
+            v[i] = v[i].clamp(lo, hi);
+        }
+    };
+
+    let mut p = p0.to_vec();
+    clamp_vec(&mut p);
+
+    let cost_fn = |params: &[f64]| -> (Vec<f64>, f64) {
+        let pred = eval_model(kind, t, params, ctx);
+        let mut r = Vec::with_capacity(n);
+        let mut sse = 0.0;
+        for i in 0..n {
+            let d = y[i] - pred[i];
+            r.push(d);
+            sse += d * d;
+        }
+        if !sse.is_finite() {
+            return (vec![0.0; n], f64::INFINITY);
+        }
+        (r, sse)
+    };
+
+    let (mut res, mut sse) = cost_fn(&p);
+    let mut lambda = 1e-3_f64;
+    let mut iters = 0usize;
+
+    for iter in 0..max_iter {
+        iters = iter + 1;
+        // Numerical central Jacobian J_ij = d(pred_i)/d(p_j)
+        let mut jac = DMatrix::zeros(n, m);
+        for j in 0..m {
+            let span = (upper[j] - lower[j]).max(1e-6);
+            let h = (p[j].abs() * 1e-5).max(1e-6).min(span * 1e-4);
+            let mut p_plus = p.clone();
+            let mut p_minus = p.clone();
+            p_plus[j] = (p[j] + h).min(upper[j]);
+            p_minus[j] = (p[j] - h).max(lower[j]);
+            let denom = p_plus[j] - p_minus[j];
+            if denom.abs() < 1e-12 {
+                continue;
+            }
+            let y_p = eval_model(kind, t, &p_plus, ctx);
+            let y_m = eval_model(kind, t, &p_minus, ctx);
+            for i in 0..n {
+                let d = (y_p[i] - y_m[i]) / denom;
+                jac[(i, j)] = if d.is_finite() { d } else { 0.0 };
+            }
+        }
+
+        let jt = jac.transpose();
+        let jtj = &jt * &jac;
+        let g = &jt * DVector::from_column_slice(&res);
+
+        let mut accepted = false;
+        for _ in 0..12 {
+            let mut lhs = jtj.clone();
+            for j in 0..m {
+                let diag = lhs[(j, j)].abs().max(1e-6);
+                lhs[(j, j)] += lambda * diag;
+            }
+            let Some(step) = lhs.lu().solve(&g) else {
+                lambda *= 10.0;
+                continue;
+            };
+            let mut cand = p.clone();
+            let mut max_rel = 0.0_f64;
+            for j in 0..m {
+                cand[j] += step[j];
+                let rel = step[j].abs() / p[j].abs().max(1.0);
+                if rel > max_rel {
+                    max_rel = rel;
+                }
+            }
+            clamp_vec(&mut cand);
+            let (cand_res, cand_sse) = cost_fn(&cand);
+            if cand_sse < sse {
+                let rel_imp = (sse - cand_sse) / sse.max(1e-18);
+                p = cand;
+                res = cand_res;
+                sse = cand_sse;
+                lambda = (lambda * 0.3).max(1e-10);
+                accepted = true;
+                if rel_imp < 1e-10 && max_rel < 1e-7 {
+                    return (p, compute_cov(&jtj, sse, n, m), iters);
+                }
+                break;
+            } else {
+                lambda = (lambda * 5.0).min(1e12);
+            }
+        }
+        if !accepted && lambda >= 1e11 {
+            break;
+        }
+    }
+
+    // Final Jacobian for standard errors
+    let mut jac = DMatrix::zeros(n, m);
+    for j in 0..m {
+        let span = (upper[j] - lower[j]).max(1e-6);
+        let h = (p[j].abs() * 1e-5).max(1e-6).min(span * 1e-4);
+        let mut p_plus = p.clone();
+        let mut p_minus = p.clone();
+        p_plus[j] = (p[j] + h).min(upper[j]);
+        p_minus[j] = (p[j] - h).max(lower[j]);
+        let denom = p_plus[j] - p_minus[j];
+        if denom.abs() < 1e-12 {
+            continue;
+        }
+        let y_p = eval_model(kind, t, &p_plus, ctx);
+        let y_m = eval_model(kind, t, &p_minus, ctx);
+        for i in 0..n {
+            let d = (y_p[i] - y_m[i]) / denom;
+            jac[(i, j)] = if d.is_finite() { d } else { 0.0 };
+        }
+    }
+    let jtj = jac.transpose() * &jac;
+    (p, compute_cov(&jtj, sse, n, m), iters)
+}
+
+fn compute_cov(jtj: &DMatrix<f64>, sse: f64, n: usize, m: usize) -> Option<DMatrix<f64>> {
+    if n <= m {
+        return None;
+    }
+    let s2 = sse / ((n - m) as f64);
+    jtj.clone().try_inverse().map(|inv| inv * s2)
+}
+
+/// Fit model with optional exclusion range and optional fast decimated pre-fit.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_model(
+    kind: ModelKind,
+    t_full: &[f64],
+    y_full: &[f64],
+    exclusion: Option<(f64, f64)>,
+    p0: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+    ctx: &FitContext,
+    fast_mode: bool,
+) -> Result<FitResult, String> {
+    let mut t_fit = Vec::with_capacity(t_full.len());
+    let mut y_fit = Vec::with_capacity(y_full.len());
+    for (&t, &y) in t_full.iter().zip(y_full.iter()) {
+        let excluded = exclusion
+            .map(|(a, b)| t >= a.min(b) && t <= a.max(b))
+            .unwrap_or(false);
+        if !excluded && t.is_finite() && y.is_finite() {
+            t_fit.push(t);
+            y_fit.push(y);
+        }
+    }
+    let m = kind.param_names().len();
+    if t_fit.len() <= m + 2 {
+        return Err("Too few unexcluded points to fit the selected model.".into());
+    }
+
+    // Two-stage fitting: fast coarse optimization on <= 600 points, then refinement
+    let (t_stage1, y_stage1) = uniform_subsample(&t_fit, &y_fit, 600);
+    let (p_coarse, _, iter1) = bounded_lm(kind, &t_stage1, &y_stage1, p0, lower, upper, ctx, 60);
+
+    let (mut params, cov, iter2, n_used) = if fast_mode && t_fit.len() > 1000 {
+        let (tf, yf) = uniform_subsample(&t_fit, &y_fit, 1000);
+        let (pf, cf, it) = bounded_lm(kind, &tf, &yf, &p_coarse, lower, upper, ctx, 40);
+        (pf, cf, it, tf.len())
+    } else if t_fit.len() > 600 {
+        let (pf, cf, it) = bounded_lm(kind, &t_fit, &y_fit, &p_coarse, lower, upper, ctx, 40);
+        (pf, cf, it, t_fit.len())
+    } else {
+        let (pf, cf, it) = bounded_lm(kind, &t_fit, &y_fit, &p_coarse, lower, upper, ctx, 40);
+        (pf, cf, it, t_fit.len())
+    };
+
+    // Sort multi-two-state components by ascending Tm for tidy reporting
+    if matches!(kind, ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3) {
+        let mut pairs: Vec<(f64, f64)> = params.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (idx, (dh, tm)) in pairs.into_iter().enumerate() {
+            params[2 * idx] = dh;
+            params[2 * idx + 1] = tm;
+        }
+    }
+
+    let std_errors: Vec<Option<f64>> = (0..m)
+        .map(|i| {
+            cov.as_ref()
+                .map(|c| c[(i, i)])
+                .filter(|&v| v.is_finite() && v >= 0.0)
+                .map(f64::sqrt)
+        })
+        .collect();
+
+    let curve_full = eval_model(kind, t_full, &params, ctx);
+    let residuals_full: Vec<f64> = y_full
+        .iter()
+        .zip(curve_full.iter())
+        .map(|(obs, pred)| obs - pred)
+        .collect();
+
+    // Metrics computed on unexcluded fit range
+    let fit_pred = eval_model(kind, &t_fit, &params, ctx);
+    let y_mean = y_fit.iter().sum::<f64>() / (y_fit.len() as f64);
+    let mut ss_res = 0.0;
+    let mut ss_tot = 0.0;
+    for i in 0..y_fit.len() {
+        let r = y_fit[i] - fit_pred[i];
+        ss_res += r * r;
+        let dt = y_fit[i] - y_mean;
+        ss_tot += dt * dt;
+    }
+    let r_squared = if ss_tot > 0.0 {
+        1.0 - ss_res / ss_tot
+    } else {
+        0.0
+    };
+    let rmse = (ss_res / (y_fit.len() as f64)).sqrt();
+
+    // Estimate noise variance from outer 10% wings of y_fit
+    let wing = (y_fit.len() / 10).max(2).min(y_fit.len() / 2);
+    let mut noise_pts = Vec::with_capacity(wing * 2);
+    noise_pts.extend_from_slice(&y_fit[..wing]);
+    noise_pts.extend_from_slice(&y_fit[y_fit.len() - wing..]);
+    let nm = noise_pts.iter().sum::<f64>() / (noise_pts.len() as f64);
+    let noise_var = noise_pts
+        .iter()
+        .map(|v| (v - nm) * (v - nm))
+        .sum::<f64>()
+        / ((noise_pts.len() - 1).max(1) as f64);
+    let dof = (y_fit.len().saturating_sub(m)).max(1) as f64;
+    let reduced_chi2 = if noise_var > 1e-18 {
+        (ss_res / noise_var) / dof
+    } else {
+        f64::INFINITY
+    };
+
+    let mut components_full = Vec::new();
+    if matches!(kind, ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3) {
+        for (idx, pair) in params.chunks_exact(2).enumerate() {
+            components_full.push((
+                format!("Peak {} (Tm={:.2} °C)", idx + 1, pair[1]),
+                eval_two_state(t_full, pair[0], pair[1]),
+            ));
+        }
+    }
+
+    Ok(FitResult {
+        kind,
+        param_names: kind.param_names().iter().map(|s| s.to_string()).collect(),
+        params,
+        std_errors,
+        r_squared,
+        rmse,
+        reduced_chi2,
+        iterations: iter1 + iter2,
+        n_points_used: n_used,
+        curve_full,
+        residuals_full,
+        components_full,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processing::{
+        downsample_lttb, estimate_cold_denaturation, gibbs_helmholtz, trapz,
+    };
+
+    #[test]
+    fn two_state_fit_recovers_exact_parameters() {
+        let t: Vec<f64> = (0..400).map(|i| 30.0 + (i as f64) * 0.15).collect();
+        let y = eval_two_state(&t, 450.0, 68.5);
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let (p0, lo, hi) = default_guess_and_bounds(ModelKind::TwoState, &t, &y, &ctx);
+        let res = fit_model(ModelKind::TwoState, &t, &y, None, &p0, &lo, &hi, &ctx, false).unwrap();
+        assert!((res.params[0] - 450.0).abs() < 1e-2, "dH={}", res.params[0]);
+        assert!((res.params[1] - 68.5).abs() < 1e-3, "Tm={}", res.params[1]);
+        assert!(res.r_squared > 0.999999);
+        // Calorimetric enthalpy matches model ΔH closely
+        let dh_cal = trapz(&t, &y) / 1000.0;
+        assert!((dh_cal - 450.0).abs() < 2.0, "dH_cal={dh_cal}");
+    }
+
+    #[test]
+    fn multi_two_state_deconvolves_two_peaks() {
+        let t: Vec<f64> = (0..500).map(|i| 30.0 + (i as f64) * 0.14).collect();
+        let y = eval_multi_two_state(&t, &[220.0, 56.0, 420.0, 72.0]);
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let p0 = [200.0, 55.0, 400.0, 73.0];
+        let lo = [10.0, 30.0, 10.0, 30.0];
+        let hi = [2000.0, 100.0, 2000.0, 100.0];
+        let res = fit_model(
+            ModelKind::MultiTwoState2,
+            &t,
+            &y,
+            None,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!(res.r_squared > 0.9999, "R2={}", res.r_squared);
+        assert!((res.params[1] - 56.0).abs() < 0.05, "Tm1={}", res.params[1]);
+        assert!((res.params[3] - 72.0).abs() < 0.05, "Tm2={}", res.params[3]);
+    }
+
+    #[test]
+    fn irreversible_fit_recovers_parameters() {
+        let t: Vec<f64> = (0..400).map(|i| 30.0 + (i as f64) * 0.15).collect();
+        let y = eval_irreversible(&t, 480.0, 320.0, 64.0, 1.0);
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let (p0, lo, hi) = default_guess_and_bounds(ModelKind::Irreversible, &t, &y, &ctx);
+        let res = fit_model(
+            ModelKind::Irreversible,
+            &t,
+            &y,
+            None,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!(res.r_squared > 0.9999, "R2={}", res.r_squared);
+        assert!((res.params[0] - 480.0).abs() < 1.0, "dH={}", res.params[0]);
+        assert!((res.params[2] - 64.0).abs() < 0.2, "T*={}", res.params[2]);
+    }
+
+    #[test]
+    fn lttb_preserves_sharp_peak_and_bounds() {
+        let n = 50_000;
+        let x: Vec<f64> = (0..n).map(|i| (i as f64) * 0.002).collect();
+        let mut y = vec![0.0; n];
+        y[25_000] = 100.0;
+        let ds = downsample_lttb(&x, &y, 1000);
+        assert_eq!(ds.len(), 1000);
+        let max_y = ds.iter().map(|p| p[1]).fold(0.0_f64, f64::max);
+        assert!((max_y - 100.0).abs() < 1e-9, "Peak lost: {max_y}");
+    }
+
+    #[test]
+    fn gibbs_helmholtz_zeros_at_tm_and_finds_cold_denat() {
+        let g_tm = gibbs_helmholtz(75.0, 75.0, 480_000.0, 6_500.0);
+        assert!(g_tm.abs() < 1e-9);
+        let t_cold = estimate_cold_denaturation(75.0, 480_000.0, 6_500.0);
+        assert!(t_cold.is_some());
+        let tc = t_cold.unwrap();
+        assert!(gibbs_helmholtz(tc, 75.0, 480_000.0, 6_500.0).abs() < 10.0);
+    }
+
+    #[test]
+    fn two_state_never_overflows_for_extreme_params() {
+        let t: Vec<f64> = (0..50).map(|i| 0.0 + i as f64 * 3.0).collect();
+        let y = eval_two_state(&t, 50_000.0, 70.0);
+        assert!(y.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+}
