@@ -22,7 +22,8 @@ use io_export::{
 };
 use models::{default_guess_and_bounds, eval_components, eval_model, fit_model, FitContext, FitResult, ModelKind};
 use processing::{
-    downsample_lttb, gibbs_helmholtz, process_scan, BaselineConfig, BaselineMethod, ProcessedData,
+    apply_psv_correction, downsample_lttb, gibbs_helmholtz, process_scan, BaselineConfig,
+    BaselineMethod, ProcessedData,
 };
 use readers::csc_project::{parse_conc_hint_from_name, read_csc_project, CscProject};
 use readers::{read_dsc_or_ascii, RawScan, SignalUnit, TempUnit};
@@ -88,7 +89,8 @@ fn make_dsc_plot<'a>(id: &'a str, reset: bool, allow_box_zoom: bool) -> Plot<'a>
     let mut p = Plot::new(id)
         .allow_drag(false)
         .allow_boxed_zoom(allow_box_zoom)
-        .boxed_zoom_pointer_button(egui::PointerButton::Primary);
+        .boxed_zoom_pointer_button(egui::PointerButton::Primary)
+        .y_axis_min_width(54.0);
     if reset {
         p = p.reset();
     }
@@ -222,6 +224,8 @@ struct DscApp {
     rate_c_min_str: String,
     num_residues_str: String,
     q_water_str: String,
+    use_psv: bool,
+    psv_ml_g_str: String,
     metadata_missing_mw: bool,
     metadata_missing_conc: bool,
     metadata_warning: Option<String>,
@@ -305,6 +309,8 @@ impl Default for DscApp {
             rate_c_min_str: "1.0".into(),
             num_residues_str: "129".into(),
             q_water_str: "16.0".into(),
+            use_psv: false,
+            psv_ml_g_str: "0.73".into(),
             metadata_missing_mw: false,
             metadata_missing_conc: false,
             metadata_warning: None,
@@ -332,7 +338,7 @@ impl Default for DscApp {
             processed: None,
             fit_result: None,
             results_table: Vec::new(),
-            overlay_tabs: vec![OverlayTab::new("Nakładka 1")],
+            overlay_tabs: vec![OverlayTab::new("Zestaw 1")],
             active_overlay_idx: 0,
             overlay_heat_only: true,
             overlay_next_color: 0,
@@ -420,26 +426,34 @@ impl DscApp {
     }
 
     fn rebuild_metadata_warning(&mut self) {
+        let lang = self.lang;
         let mut missing = Vec::new();
         if self.metadata_missing_mw {
-            missing.push(format!("MW (now {} kDa)", self.mw_kda_str.trim()));
+            missing.push(match lang {
+                Lang::En => format!("MW (now {} kDa)", self.mw_kda_str.trim()),
+                Lang::Pl => format!("MW (obecnie {} kDa)", self.mw_kda_str.trim()),
+            });
         }
         if self.metadata_missing_conc {
-            missing.push(format!("Conc. (now {} mg/mL)", self.conc_mg_ml_str.trim()));
+            missing.push(match lang {
+                Lang::En => format!("Conc. (now {} mg/mL)", self.conc_mg_ml_str.trim()),
+                Lang::Pl => format!("Stęż. (obecnie {} mg/mL)", self.conc_mg_ml_str.trim()),
+            });
         }
         if missing.is_empty() {
             self.metadata_warning = None;
             return;
         }
-        let mut msg = format!(
-            "⚠ Missing in file: {} — verify before fitting.",
-            missing.join(", ")
-        );
+        let mut msg = match lang {
+            Lang::En => format!("⚠ Missing in file: {} — verify before fitting.", missing.join(", ")),
+            Lang::Pl => format!("⚠ Brak w pliku: {} — sprawdź przed fitowaniem.", missing.join(", ")),
+        };
         if let Some(hint) = self.conc_hint_mg_ml {
-            msg.push_str(&format!(
-                " Name suggests ~{} mg/mL.",
-                Self::format_compact_f64(hint)
-            ));
+            let h = Self::format_compact_f64(hint);
+            msg.push_str(&match lang {
+                Lang::En => format!(" Name suggests ~{h} mg/mL."),
+                Lang::Pl => format!(" Nazwa sugeruje ~{h} mg/mL."),
+            });
         }
         self.metadata_warning = Some(msg);
     }
@@ -541,6 +555,7 @@ impl DscApp {
             .pick_file()
     }
 
+    #[allow(dead_code)]
     fn open_csc_dialog(&mut self) {
         if let Some(p) = FileDialog::new()
             .set_title("Open NanoAnalyze Project (.csc)")
@@ -559,10 +574,10 @@ impl DscApp {
                 let nf = proj.folders.len();
                 let ne = proj.entries.len();
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                self.status_msg = format!(
-                    "Loaded .csc project '{}' ({nf} folders, {ne} scans) in {ms:.0} ms.",
-                    proj.name
-                );
+                self.status_msg = match self.lang {
+                    Lang::En => format!("Loaded .csc project '{}' ({nf} folders, {ne} scans) in {ms:.0} ms.", proj.name),
+                    Lang::Pl => format!("Wczytano projekt .csc '{}' ({nf} kat., {ne} skanów) w {ms:.0} ms.", proj.name),
+                };
                 self.csc_project = Some(proj);
                 self.csc_selected_folder_id = None;
                 self.show_csc_explorer = true;
@@ -609,9 +624,12 @@ impl DscApp {
             self.t_max_str = format!("{hi:.2}");
         }
         self.run_processing_soft(true);
-        self.status_msg = match &self.metadata_warning {
-            Some(w) => format!("Loaded sample '{}' from .csc project. | {w}", entry.scan_name),
-            None => format!("Loaded sample '{}' from .csc project.", entry.scan_name),
+        let lang = self.lang;
+        self.status_msg = match (&self.metadata_warning, lang) {
+            (Some(w), Lang::En) => format!("Loaded sample '{}' from .csc project. | {w}", entry.scan_name),
+            (None, Lang::En) => format!("Loaded sample '{}' from .csc project.", entry.scan_name),
+            (Some(w), Lang::Pl) => format!("Wczytano próbkę '{}' z pliku .csc. | {w}", entry.scan_name),
+            (None, Lang::Pl) => format!("Wczytano próbkę '{}' z pliku .csc.", entry.scan_name),
         };
     }
 
@@ -636,10 +654,10 @@ impl DscApp {
         if !self.sample_scans.is_empty() {
             self.run_processing_soft(false);
         }
-        self.status_msg = format!(
-            "Loaded buffer '{}' from .csc project.",
-            entry.scan_name
-        );
+        self.status_msg = match self.lang {
+            Lang::En => format!("Loaded buffer '{}' from .csc project.", entry.scan_name),
+            Lang::Pl => format!("Wczytano bufor '{}' z pliku .csc.", entry.scan_name),
+        };
     }
 
     fn import_csc_saved_results(&mut self) {
@@ -668,7 +686,10 @@ impl DscApp {
             added += 1;
         }
         self.active_tab = ViewTab::Table;
-        self.status_msg = format!("Imported {added} saved NanoAnalyze result row(s) into Results Table.");
+        self.status_msg = match self.lang {
+            Lang::En => format!("Imported {added} saved NanoAnalyze result row(s) into Results Table."),
+            Lang::Pl => format!("Zaimportowano {added} zapisanych wyników NanoAnalyze do tabeli."),
+        };
     }
 
     fn load_sample_from_path(&mut self, path: PathBuf) {
@@ -709,11 +730,12 @@ impl DscApp {
                 self.fit_result = None;
                 self.active_tab = ViewTab::Raw;
                 self.reset_plots = true;
-                let base_msg = format!(
-                    "Loaded {} ({n_scans} scans, {n_pts} pts) in {:.1} ms.",
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let base_msg = match self.lang {
+                    Lang::En => format!("Loaded {fname} ({n_scans} scans, {n_pts} pts) in {ms:.1} ms."),
+                    Lang::Pl => format!("Wczytano {fname} ({n_scans} skanów, {n_pts} pkt) w {ms:.1} ms."),
+                };
                 self.status_msg = match &self.metadata_warning {
                     Some(w) => format!("{base_msg} | {w}"),
                     None => base_msg,
@@ -742,11 +764,12 @@ impl DscApp {
                     .map(|(i, _)| i)
                     .unwrap_or(0);
                 self.reset_plots = true;
-                self.status_msg = format!(
-                    "Loaded buffer {} ({n_scans} scans, {n_pts} pts) in {:.1} ms.",
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.status_msg = match self.lang {
+                    Lang::En => format!("Loaded buffer {fname} ({n_scans} scans, {n_pts} pts) in {ms:.1} ms."),
+                    Lang::Pl => format!("Wczytano bufor {fname} ({n_scans} skanów, {n_pts} pkt) w {ms:.1} ms."),
+                };
                 if !self.sample_scans.is_empty() {
                     self.run_processing_soft(false);
                 }
@@ -828,7 +851,12 @@ impl DscApp {
         };
 
         match res {
-            Ok(data) => {
+            Ok(mut data) => {
+                if self.use_psv {
+                    if let Some(psv) = parse_f64_pl(&self.psv_ml_g_str) {
+                        apply_psv_correction(&mut data, mw, psv);
+                    }
+                }
                 let n = data.temp_cp.len();
                 let tm = data.thermo.tm_c;
                 let dh_cal = data.thermo.delta_h_cal_j_mol / 1000.0;
@@ -839,15 +867,18 @@ impl DscApp {
                     self.active_tab = ViewTab::Baseline;
                     self.reset_plots = true;
                 }
+                let lang = self.lang;
                 if let Some(reason) = fallback_reason {
-                    self.status_msg = format!(
-                        "⚠ Previewing flat baseline ({reason}) — adjust T range / Pre / Post on tab 2."
-                    );
+                    self.status_msg = match lang {
+                        Lang::En => format!("⚠ Previewing flat baseline ({reason}) — adjust T range / Pre / Post on tab 2."),
+                        Lang::Pl => format!("⚠ Podgląd płaskiej linii bazowej ({reason}) — ustaw zakres T / Pre / Post na karcie 2."),
+                    };
                 } else {
-                    self.status_msg = format!(
-                        "Cp ready ({n} pts, {}) — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol.",
-                        self.baseline_method.label()
-                    );
+                    let bl_lbl = self.baseline_method.label_i18n(lang);
+                    self.status_msg = match lang {
+                        Lang::En => format!("Cp ready ({n} pts, {bl_lbl}) — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol."),
+                        Lang::Pl => format!("Cp gotowe ({n} pkt, {bl_lbl}) — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol."),
+                    };
                 }
             }
             Err(e) => self.error_msg = Some(e),
@@ -902,10 +933,16 @@ impl DscApp {
             t_max,
             &cfg,
         ) {
-            Ok(data) => {
+            Ok(mut data) => {
+                if self.use_psv {
+                    if let Some(psv) = parse_f64_pl(&self.psv_ml_g_str) {
+                        apply_psv_correction(&mut data, mw, psv);
+                    }
+                }
                 let n = data.temp_cp.len();
                 let tm = data.thermo.tm_c;
                 let dh_cal = data.thermo.delta_h_cal_j_mol / 1000.0;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.processed = Some(data);
                 self.fit_result = None;
                 self.reset_model_fields_defaults();
@@ -913,10 +950,10 @@ impl DscApp {
                     self.active_tab = ViewTab::Baseline;
                     self.reset_plots = true;
                 }
-                self.status_msg = format!(
-                    "Processed {n} pts in {:.1} ms — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol.",
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
+                self.status_msg = match self.lang {
+                    Lang::En => format!("Processed {n} pts in {ms:.1} ms — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol."),
+                    Lang::Pl => format!("Przetworzono {n} pkt w {ms:.1} ms — Tm = {tm:.2} °C, ΔH_cal = {dh_cal:.1} kJ/mol."),
+                };
             }
             Err(e) => self.error_msg = Some(e),
         }
@@ -975,14 +1012,13 @@ impl DscApp {
             self.fast_fit,
         ) {
             Ok(res) => {
-                self.status_msg = format!(
-                    "Fitted {} in {:.1} ms ({} iters, {} pts, R² = {:.5}).",
-                    res.kind.label(),
-                    t0.elapsed().as_secs_f64() * 1000.0,
-                    res.iterations,
-                    res.n_points_used,
-                    res.r_squared
-                );
+                let lang = self.lang;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let mlabel = res.kind.label_i18n(lang);
+                self.status_msg = match lang {
+                    Lang::En => format!("Fitted {mlabel} in {ms:.1} ms ({} iters, {} pts, R² = {:.5}).", res.iterations, res.n_points_used, res.r_squared),
+                    Lang::Pl => format!("Dopasowano {mlabel} w {ms:.1} ms ({} iter., {} pkt, R² = {:.5}).", res.iterations, res.n_points_used, res.r_squared),
+                };
                 self.fit_result = Some(res);
                 self.active_tab = ViewTab::Fit;
                 self.reset_plots = true;
@@ -1032,7 +1068,10 @@ impl DscApp {
             rmse,
             params_summary,
         });
-        self.status_msg = format!("Added row #{} to Results Table.", self.results_table.len());
+        self.status_msg = match self.lang {
+            Lang::En => format!("Added row #{} to Results Table.", self.results_table.len()),
+            Lang::Pl => format!("Dodano wiersz #{} do tabeli wyników.", self.results_table.len()),
+        };
     }
 
     fn export_report(&mut self) {
@@ -1126,6 +1165,8 @@ impl DscApp {
             rate_c_min: self.rate_c_min_str.clone(),
             num_residues: self.num_residues_str.clone(),
             q_water: self.q_water_str.clone(),
+            use_psv: self.use_psv,
+            psv_ml_g: self.psv_ml_g_str.clone(),
             t_min: self.t_min_str.clone(),
             t_max: self.t_max_str.clone(),
             baseline_method: self.baseline_method,
@@ -1142,7 +1183,12 @@ impl DscApp {
             results_table: self.results_table.clone(),
         };
         match save_session(&path, &state) {
-            Ok(()) => self.status_msg = format!("Session saved to {}", path.display()),
+            Ok(()) => {
+                self.status_msg = match self.lang {
+                    Lang::En => format!("Session saved to {}", path.display()),
+                    Lang::Pl => format!("Zapisano sesję do {}", path.display()),
+                };
+            }
             Err(e) => self.error_msg = Some(e),
         }
     }
@@ -1181,6 +1227,8 @@ impl DscApp {
                 self.rate_c_min_str = st.rate_c_min;
                 self.num_residues_str = st.num_residues;
                 self.q_water_str = st.q_water;
+                self.use_psv = st.use_psv;
+                self.psv_ml_g_str = st.psv_ml_g;
                 self.t_min_str = st.t_min;
                 self.t_max_str = st.t_max;
                 self.baseline_method = st.baseline_method;
@@ -1218,7 +1266,10 @@ impl DscApp {
                     self.pick_mode = PickMode::None;
                     self.run_processing_soft(false);
                     self.reset_plots = true;
-                    self.status_msg = format!("Analysis range set: [{lo:.2}, {hi:.2}] °C");
+                    self.status_msg = match self.lang {
+                        Lang::En => format!("Analysis range set: [{lo:.2}, {hi:.2}] °C"),
+                        Lang::Pl => format!("Ustawiono zakres analizy: [{lo:.2}, {hi:.2}] °C"),
+                    };
                 }
                 PickMode::Pre => {
                     self.pre_t1_str = format!("{lo:.2}");
@@ -1230,7 +1281,10 @@ impl DscApp {
                     self.run_processing_soft(false);
                     // Preserve any explicit warning from run_processing_soft
                     if !self.status_msg.starts_with('⚠') {
-                        self.status_msg = format!("Pre range updated: [{lo:.2}, {hi:.2}] °C — baseline recalculated.");
+                        self.status_msg = match self.lang {
+                            Lang::En => format!("Pre range updated: [{lo:.2}, {hi:.2}] °C — baseline recalculated."),
+                            Lang::Pl => format!("Zakres Pre ustawiony: [{lo:.2}, {hi:.2}] °C — przeliczono linię bazową."),
+                        };
                     }
                 }
                 PickMode::Post => {
@@ -1242,7 +1296,10 @@ impl DscApp {
                     self.pick_mode = PickMode::None;
                     self.run_processing_soft(false);
                     if !self.status_msg.starts_with('⚠') {
-                        self.status_msg = format!("Post range updated: [{lo:.2}, {hi:.2}] °C — baseline recalculated.");
+                        self.status_msg = match self.lang {
+                            Lang::En => format!("Post range updated: [{lo:.2}, {hi:.2}] °C — baseline recalculated."),
+                            Lang::Pl => format!("Zakres Post ustawiony: [{lo:.2}, {hi:.2}] °C — przeliczono linię bazową."),
+                        };
                     }
                 }
                 PickMode::Exclude => {
@@ -1250,25 +1307,33 @@ impl DscApp {
                     self.excl_t1_str = format!("{lo:.2}");
                     self.excl_t2_str = format!("{hi:.2}");
                     self.pick_mode = PickMode::None;
-                    self.status_msg = format!("Fit exclusion range set: [{lo:.2}, {hi:.2}] °C (click Fit Model! to apply).");
+                    self.status_msg = match self.lang {
+                        Lang::En => format!("Fit exclusion range set: [{lo:.2}, {hi:.2}] °C (click Fit Model! to apply)."),
+                        Lang::Pl => format!("Ustawiono wykluczenie z fitu: [{lo:.2}, {hi:.2}] °C (kliknij Dopasuj!)."),
+                    };
                 }
                 PickMode::None => {}
             }
         } else {
             self.pick_first_t = Some(temp_clicked);
-            self.status_msg = format!("First point: {temp_clicked:.2} °C — click second boundary.");
+            self.status_msg = match self.lang {
+                Lang::En => format!("First point: {temp_clicked:.2} °C — click second boundary."),
+                Lang::Pl => format!("Pierwszy punkt: {temp_clicked:.2} °C — kliknij drugą granicę."),
+            };
         }
     }
     pub(crate) fn active_overlay_tab_name(&self) -> String {
+        let fallback = tr(self.lang, "Set 1", "Zestaw 1");
         self.overlay_tabs
             .get(self.active_overlay_idx)
             .map(|t| t.name.clone())
-            .unwrap_or_else(|| "Overlay 1".into())
+            .unwrap_or_else(|| fallback.into())
     }
 
     fn ensure_active_overlay_tab(&mut self) -> usize {
         if self.overlay_tabs.is_empty() {
-            self.overlay_tabs.push(OverlayTab::new("Overlay 1"));
+            let name = tr(self.lang, "Set 1", "Zestaw 1").to_string();
+            self.overlay_tabs.push(OverlayTab::new(name));
             self.active_overlay_idx = 0;
         } else if self.active_overlay_idx >= self.overlay_tabs.len() {
             self.active_overlay_idx = self.overlay_tabs.len() - 1;
@@ -1311,7 +1376,12 @@ impl DscApp {
 
     fn add_processed_cp_to_overlay(&mut self) {
         let Some(ref proc_data) = self.processed else {
-            self.status_msg = "Subtract buffer first to add Cp_excess to Overlay.".into();
+            self.status_msg = tr(
+                self.lang,
+                "Subtract buffer first to add Cp_excess.",
+                "Najpierw odejmij bufor, aby dodać Cp_ex.",
+            )
+            .into();
             return;
         };
         let base_lbl = self
@@ -1340,12 +1410,20 @@ impl DscApp {
         let idx = self.ensure_active_overlay_tab();
         let n = self.overlay_tabs[idx].curves.len();
         let tname = self.overlay_tabs[idx].name.clone();
-        self.status_msg = format!("Added Cp_excess to '{tname}' ({n} curve(s)).");
+        self.status_msg = match self.lang {
+            Lang::En => format!("Added Cp_excess to '{tname}' ({n} curve(s))."),
+            Lang::Pl => format!("Dodano Cp_ex do '{tname}' (krzywych: {n})."),
+        };
     }
 
     fn add_processed_fit_to_overlay(&mut self) {
         let (Some(ref proc_data), Some(ref fr)) = (&self.processed, &self.fit_result) else {
-            self.status_msg = "Fit a model first to add the fit curve to Overlay.".into();
+            self.status_msg = tr(
+                self.lang,
+                "Fit a model first to add the fit curve.",
+                "Najpierw dopasuj model, aby dodać krzywą dopasowania.",
+            )
+            .into();
             return;
         };
         let base_lbl = self
@@ -1374,7 +1452,10 @@ impl DscApp {
         let idx = self.ensure_active_overlay_tab();
         let n = self.overlay_tabs[idx].curves.len();
         let tname = self.overlay_tabs[idx].name.clone();
-        self.status_msg = format!("Added Fit curve to '{tname}' ({n} curve(s)).");
+        self.status_msg = match self.lang {
+            Lang::En => format!("Added Fit curve to '{tname}' ({n} curve(s))."),
+            Lang::Pl => format!("Dodano krzywą dopasowania do '{tname}' (krzywych: {n})."),
+        };
     }
 
     fn add_files_to_overlay_dialog(&mut self) {
@@ -1420,7 +1501,10 @@ impl DscApp {
             let idx = self.ensure_active_overlay_tab();
             let n = self.overlay_tabs[idx].curves.len();
             let tname = self.overlay_tabs[idx].name.clone();
-            self.status_msg = format!("Added {added} curve(s) to '{tname}' ({n} total).");
+            self.status_msg = match self.lang {
+                Lang::En => format!("Added {added} curve(s) to '{tname}' ({n} total)."),
+                Lang::Pl => format!("Dodano krzywych: {added} do '{tname}' (łącznie: {n})."),
+            };
         }
         if !errors.is_empty() {
             self.error_msg = Some(errors.join("\n"));
@@ -1460,13 +1544,21 @@ impl DscApp {
             }
         }
         self.reset_plots = true;
-        self.status_msg = format!("Auto-stacked {idx} visible curve(s) with step {step:.3}.");
+        self.status_msg = match self.lang {
+            Lang::En => format!("Auto-stacked {idx} visible curve(s) with step {step:.3}."),
+            Lang::Pl => format!("Rozsunięto {idx} widocznych krzywych (krok {step:.3})."),
+        };
     }
 
     fn export_overlay_dialog(&mut self) {
         let tidx = self.ensure_active_overlay_tab();
         if self.overlay_tabs[tidx].curves.iter().all(|c| !c.visible) {
-            self.status_msg = "No visible overlay curves to export.".into();
+            self.status_msg = tr(
+                self.lang,
+                "No visible curves to export.",
+                "Brak widocznych krzywych do eksportu.",
+            )
+            .into();
             return;
         }
         let safe_name = self.overlay_tabs[tidx]
@@ -1480,7 +1572,12 @@ impl DscApp {
             return;
         };
         match save_overlay_csv(&path, &self.overlay_tabs[tidx].curves) {
-            Ok(()) => self.status_msg = format!("Exported overlay CSV to {}", path.display()),
+            Ok(()) => {
+                self.status_msg = match self.lang {
+                    Lang::En => format!("Exported comparison CSV to {}", path.display()),
+                    Lang::Pl => format!("Wyeksportowano CSV porównania do {}", path.display()),
+                };
+            }
             Err(e) => self.error_msg = Some(e),
         }
     }
@@ -1492,7 +1589,12 @@ impl DscApp {
             && self.project_analyses.is_empty()
             && self.total_overlay_curves() == 0
         {
-            self.status_msg = "Nothing to save — load a scan or create an analysis first.".into();
+            self.status_msg = tr(
+                self.lang,
+                "Nothing to save — load a scan or create an analysis first.",
+                "Brak danych do zapisu — wczytaj skan lub utwórz analizę.",
+            )
+            .into();
             return;
         }
         let default_fname = format!(
@@ -1507,7 +1609,7 @@ impl DscApp {
             return;
         };
         let proj = DscProjectFile {
-            version: "2.3.0".into(),
+            version: "2.4.1".into(),
             project_name: self.project_name.clone(),
             scans: self.project_scans.clone(),
             analyses: self.project_analyses.clone(),
@@ -1529,19 +1631,19 @@ impl DscApp {
             rate_c_min: self.rate_c_min_str.clone(),
             num_residues: self.num_residues_str.clone(),
             q_water: self.q_water_str.clone(),
+            use_psv: self.use_psv,
+            psv_ml_g: self.psv_ml_g_str.clone(),
             overlay_curves: Vec::new(),
         };
         let t0 = Instant::now();
         match save_dsc_project(&path, &proj) {
             Ok(()) => {
-                self.status_msg = format!(
-                    "Saved project {} ({} scans, {} analyses, {} overlay tab(s)) in {:.0} ms.",
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or("project.dscproj"),
-                    proj.scans.len(),
-                    proj.analyses.len(),
-                    proj.overlay_tabs.len(),
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("project.dscproj");
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.status_msg = match self.lang {
+                    Lang::En => format!("Saved project {fname} ({} scans, {} analyses, {} tab(s)) in {ms:.0} ms.", proj.scans.len(), proj.analyses.len(), proj.overlay_tabs.len()),
+                    Lang::Pl => format!("Zapisano projekt {fname} (skanów: {}, analiz: {}, kart: {}) w {ms:.0} ms.", proj.scans.len(), proj.analyses.len(), proj.overlay_tabs.len()),
+                };
             }
             Err(e) => self.error_msg = Some(e),
         }
@@ -1592,6 +1694,8 @@ impl DscApp {
                 self.rate_c_min_str = proj.rate_c_min;
                 self.num_residues_str = proj.num_residues;
                 self.q_water_str = proj.q_water;
+                self.use_psv = proj.use_psv;
+                self.psv_ml_g_str = proj.psv_ml_g;
 
                 // Restore multi-tab overlay (migrating legacy v2.2.0 single list if present)
                 if !proj.overlay_tabs.is_empty() {
@@ -1632,12 +1736,11 @@ impl DscApp {
                     self.active_tab = ViewTab::Overlay;
                 }
                 self.reset_plots = true;
-                self.status_msg = format!(
-                    "Loaded project '{}' ({n_lib} scans, {n_an} analyses, {} overlay tab(s)) in {:.0} ms.",
-                    self.project_name,
-                    self.overlay_tabs.len(),
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.status_msg = match self.lang {
+                    Lang::En => format!("Loaded project '{}' ({n_lib} scans, {n_an} analyses, {} tab(s)) in {ms:.0} ms.", self.project_name, self.overlay_tabs.len()),
+                    Lang::Pl => format!("Wczytano projekt '{}' (skanów: {n_lib}, analiz: {n_an}, kart: {}) w {ms:.0} ms.", self.project_name, self.overlay_tabs.len()),
+                };
             }
             Err(e) => self.error_msg = Some(e),
         }
@@ -1679,12 +1782,12 @@ impl eframe::App for DscApp {
                 });
         }
         if self.show_about {
-            egui::Window::new(tr(lang, "About DSC Toolbox 2.4.0", "O programie DSC Toolbox 2.4.0"))
+            egui::Window::new(tr(lang, "About DSC Toolbox 2.4.1", "O programie DSC Toolbox 2.4.1"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.4.0 (Rust Edition)").strong());
+                    ui.label(egui::RichText::new("DSC Toolbox v2.4.1 (Rust Edition)").strong());
                     ui.label(tr(
                         lang,
                         "Native reader for TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), .dscproj & ASCII",
@@ -1744,7 +1847,7 @@ impl eframe::App for DscApp {
             .min_width(280.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("DSC Toolbox 2.4.0");
+                    ui.heading("DSC Toolbox 2.4.1");
                     ui.separator();
 
                     // 1. Data Loading
@@ -1783,23 +1886,12 @@ impl eframe::App for DscApp {
                                 .button(tr(lang, "Project Explorer", "Eksplorator projektu"))
                                 .on_hover_text(tr(
                                     lang,
-                                    "Open the separate Project Explorer window (folders, independent analyses, and .dscproj archive)",
-                                    "Otwórz osobne okno Eksploratora projektu (katalogi, niezależne analizy i archiwum .dscproj)",
+                                    "Open the separate Project Explorer window (folders, .dsc/.csc/CSV library, independent analyses, and .dscproj archive)",
+                                    "Otwórz osobne okno Eksploratora projektu (katalogi, pliki .dsc/.csc/CSV, niezależne analizy i archiwum .dscproj)",
                                 ))
                                 .clicked()
                             {
                                 self.show_project_explorer = true;
-                            }
-                            if ui
-                                .button(tr(lang, "Open .csc...", "Otwórz .csc..."))
-                                .on_hover_text(tr(
-                                    lang,
-                                    "Open a NanoAnalyze .csc project file in a dedicated Explorer window",
-                                    "Otwórz projekt NanoAnalyze .csc w osobnym oknie",
-                                ))
-                                .clicked()
-                            {
-                                self.open_csc_dialog();
                             }
                             if self.csc_project.is_some()
                                 && ui.small_button("CSC").clicked()
@@ -1809,7 +1901,12 @@ impl eframe::App for DscApp {
                         });
 
                         ui.horizontal(|ui| {
-                            ui.label(tr(lang, "CSV Temp:", "Temp CSV:"));
+                            ui.label(tr(lang, "Temp:", "Temp.:"))
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Temperature unit hint used when importing plain-text CSV/TXT files",
+                                    "Jednostka temperatury używana przy imporcie plików tekstowych CSV/TXT",
+                                ));
                             egui::ComboBox::from_id_salt("csv_temp_unit")
                                 .width(50.0)
                                 .selected_text(self.sample_temp_unit.label())
@@ -1992,6 +2089,20 @@ impl eframe::App for DscApp {
                             ui.end_row();
                             ui.label(tr(lang, "Water q (ZB):", "Parametr q wody (ZB):"));
                             ui.add(egui::TextEdit::singleline(&mut self.q_water_str).desired_width(80.0));
+                            ui.end_row();
+                            ui.checkbox(
+                                &mut self.use_psv,
+                                tr(lang, "PSV [mL/g]:", "PSV [mL/g]:"),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Optional partial specific volume correction (displaced water: +MW·PSV·4.184 J/(mol·K), e.g. lysozyme ~0.703, typical proteins ~0.73). Shifts absolute Cp only; ΔH, Tm, ΔCp and Cp_ex remain unchanged.",
+                                "Opcjonalna poprawka cząstkowej objętości właściwej (wyparta woda: +MW·PSV·4.184 J/(mol·K), np. lizozym ~0.703, typowe białka ~0.73). Przesuwa wyłącznie bezwzględne Cp; ΔH, Tm, ΔCp i Cp_ex pozostają bez zmian.",
+                            ));
+                            ui.add_enabled(
+                                self.use_psv,
+                                egui::TextEdit::singleline(&mut self.psv_ml_g_str).desired_width(80.0),
+                            );
                             ui.end_row();
                         });
                         if let Some(ref warn) = self.metadata_warning {
@@ -2433,7 +2544,7 @@ impl eframe::App for DscApp {
                                 .on_hover_text(tr(
                                     lang,
                                     "Save self-contained gzipped project with scan folders, independent analyses, results table, and all overlay tabs",
-                                    "Zapisz samodzielne archiwum projektu (.dscproj) ze skanami, analizami, tabelą wyników i wszystkimi kartami nakładki",
+                                    "Zapisz samodzielne archiwum projektu (.dscproj) ze skanami, analizami, tabelą wyników i wszystkimi kartami porównania",
                                 ))
                                 .clicked()
                             {
@@ -2489,7 +2600,7 @@ impl eframe::App for DscApp {
                     ViewTab::Overlay,
                     format!(
                         "{} ({overlay_total})",
-                        tr(lang, "6. Overlay", "6. Nakładka")
+                        tr(lang, "6. Overlay", "6. Porównanie")
                     ),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2624,7 +2735,7 @@ impl eframe::App for DscApp {
                     let p = make_dsc_plot("baseline_plot", self.reset_plots, !picking)
                         .legend(Legend::default().position(Corner::LeftTop))
                         .x_axis_label(tr(lang, "Temperature (°C)", "Temperatura (°C)"))
-                        .y_axis_label("Cp [J/(mol·K)]");
+                        .y_axis_label("Cp [kJ/(mol·K)]");
                     p.show(ui, |plot_ui| {
                         handle_right_drag_pan(plot_ui);
                         if let Some(ref pd) = self.processed {
@@ -2637,12 +2748,14 @@ impl eframe::App for DscApp {
                                 }
                             }
 
+                            let cp_kj: Vec<f64> = pd.cp_molar.iter().map(|&v| v * 1e-3).collect();
                             let cp_pts: PlotPoints =
-                                downsample_lttb(&pd.temp_cp, &pd.cp_molar, MAX_PLOT_POINTS).into();
+                                downsample_lttb(&pd.temp_cp, &cp_kj, MAX_PLOT_POINTS).into();
                             plot_ui.line(Line::new(cp_pts).name(tr(lang, "Molar Cp", "Molowe Cp")).width(1.6_f32));
 
+                            let bl_kj: Vec<f64> = pd.baseline.iter().map(|&v| v * 1e-3).collect();
                             let bl_pts: PlotPoints =
-                                downsample_lttb(&pd.temp_cp, &pd.baseline, MAX_PLOT_POINTS).into();
+                                downsample_lttb(&pd.temp_cp, &bl_kj, MAX_PLOT_POINTS).into();
                             plot_ui.line(
                                 Line::new(bl_pts)
                                     .name(tr(lang, "Baseline", "Linia bazowa"))
@@ -2650,10 +2763,12 @@ impl eframe::App for DscApp {
                                     .color(egui::Color32::from_rgb(244, 162, 97)),
                             );
                             if self.baseline_method != BaselineMethod::MinimumShift {
+                                let pre_kj: Vec<f64> = pd.pre_line.iter().map(|&v| v * 1e-3).collect();
+                                let post_kj: Vec<f64> = pd.post_line.iter().map(|&v| v * 1e-3).collect();
                                 let pre_pts: PlotPoints =
-                                    downsample_lttb(&pd.temp_cp, &pd.pre_line, 200).into();
+                                    downsample_lttb(&pd.temp_cp, &pre_kj, 200).into();
                                 let post_pts: PlotPoints =
-                                    downsample_lttb(&pd.temp_cp, &pd.post_line, 200).into();
+                                    downsample_lttb(&pd.temp_cp, &post_kj, 200).into();
                                 plot_ui.line(
                                     Line::new(pre_pts)
                                         .name(tr(lang, "Pre fit", "Dopas. Pre"))
@@ -2713,12 +2828,13 @@ impl eframe::App for DscApp {
                         let p = make_dsc_plot("fit_plot", self.reset_plots, !picking)
                             .legend(Legend::default().position(Corner::LeftTop))
                             .x_axis_label(tr(lang, "Temperature (°C)", "Temperatura (°C)"))
-                            .y_axis_label("Cp_excess [J/(mol·K)]");
+                            .y_axis_label("Cp_ex [kJ/(mol·K)]");
                         p.show(ui, |plot_ui| {
                             handle_right_drag_pan(plot_ui);
                             if let Some(ref pd) = self.processed {
+                                let obs_kj: Vec<f64> = pd.cp_excess.iter().map(|&v| v * 1e-3).collect();
                                 let obs_pts: PlotPoints =
-                                    downsample_lttb(&pd.temp_cp, &pd.cp_excess, MAX_PLOT_POINTS).into();
+                                    downsample_lttb(&pd.temp_cp, &obs_kj, MAX_PLOT_POINTS).into();
                                 plot_ui.line(Line::new(obs_pts).name(tr(lang, "Cp_ex (obs)", "Cp_ex (pomiar)")).width(1.5_f32));
                                 if self.excl_enabled {
                                     if let (Some(a), Some(b)) = (parse_f64_pl(&self.excl_t1_str), parse_f64_pl(&self.excl_t2_str)) {
@@ -2754,7 +2870,7 @@ impl eframe::App for DscApp {
                                         let prev_pts: PlotPoints = t_prev
                                             .iter()
                                             .zip(y_prev.iter())
-                                            .map(|(&x, &y)| [x, y])
+                                            .map(|(&x, &y)| [x, y * 1e-3])
                                             .collect();
                                         plot_ui.line(
                                             Line::new(prev_pts)
@@ -2767,7 +2883,7 @@ impl eframe::App for DscApp {
                                             let cp_pts: PlotPoints = t_prev
                                                 .iter()
                                                 .zip(comp.iter())
-                                                .map(|(&x, &y)| [x, y])
+                                                .map(|(&x, &y)| [x, y * 1e-3])
                                                 .collect();
                                             plot_ui.line(
                                                 Line::new(cp_pts)
@@ -2779,8 +2895,9 @@ impl eframe::App for DscApp {
                                     }
                                 }
                                 if let Some(ref fr) = self.fit_result {
+                                    let fit_kj: Vec<f64> = fr.curve_full.iter().map(|&v| v * 1e-3).collect();
                                     let fit_pts: PlotPoints =
-                                        downsample_lttb(&pd.temp_cp, &fr.curve_full, MAX_PLOT_POINTS).into();
+                                        downsample_lttb(&pd.temp_cp, &fit_kj, MAX_PLOT_POINTS).into();
                                     plot_ui.line(
                                         Line::new(fit_pts)
                                             .name(format!(
@@ -2793,8 +2910,9 @@ impl eframe::App for DscApp {
                                             .width(2.0_f32),
                                     );
                                     for (nm, comp) in &fr.components_full {
+                                        let comp_kj: Vec<f64> = comp.iter().map(|&v| v * 1e-3).collect();
                                         let c_pts: PlotPoints =
-                                            downsample_lttb(&pd.temp_cp, comp, MAX_PLOT_POINTS).into();
+                                            downsample_lttb(&pd.temp_cp, &comp_kj, MAX_PLOT_POINTS).into();
                                         plot_ui.line(
                                             Line::new(c_pts)
                                                 .name(nm)
@@ -2825,13 +2943,14 @@ impl eframe::App for DscApp {
                     ui.allocate_ui(egui::vec2(avail.x, res_h), |ui| {
                         make_dsc_plot("residuals_plot", self.reset_plots, true)
                             .x_axis_label(tr(lang, "Temperature (°C)", "Temperatura (°C)"))
-                            .y_axis_label(tr(lang, "Residual", "Reszty"))
+                            .y_axis_label(tr(lang, "Residual [kJ/(mol·K)]", "Reszty [kJ/(mol·K)]"))
                             .show(ui, |plot_ui| {
                                 handle_right_drag_pan(plot_ui);
                                 plot_ui.hline(HLine::new(0.0).color(egui::Color32::from_gray(120)));
                                 if let (Some(ref pd), Some(ref fr)) = (&self.processed, &self.fit_result) {
+                                    let r_kj: Vec<f64> = fr.residuals_full.iter().map(|&v| v * 1e-3).collect();
                                     let r_pts: PlotPoints =
-                                        downsample_lttb(&pd.temp_cp, &fr.residuals_full, MAX_PLOT_POINTS).into();
+                                        downsample_lttb(&pd.temp_cp, &r_kj, MAX_PLOT_POINTS).into();
                                     plot_ui.line(
                                         Line::new(r_pts)
                                             .name("Obs − Fit")
@@ -2966,12 +3085,12 @@ impl eframe::App for DscApp {
                             .on_hover_text(tr(
                                 lang,
                                 "Create a new independent Overlay comparison tab",
-                                "Utwórz nową niezależną kartę porównawczą Nakładki",
+                                "Utwórz nową niezależną kartę porównania",
                             ))
                             .clicked()
                         {
                             let new_num = self.overlay_tabs.len() + 1;
-                            let base = tr(lang, "Overlay", "Nakładka");
+                            let base = tr(lang, "Set", "Zestaw");
                             self.overlay_tabs
                                 .push(OverlayTab::new(format!("{base} {new_num}")));
                             self.active_overlay_idx = self.overlay_tabs.len() - 1;
@@ -2987,7 +3106,7 @@ impl eframe::App for DscApp {
                         if self.overlay_tabs.len() > 1
                             && ui
                                 .small_button("×")
-                                .on_hover_text(tr(lang, "Close active overlay tab", "Zamknij aktywną kartę nakładki"))
+                                .on_hover_text(tr(lang, "Close active overlay tab", "Zamknij aktywną kartę porównania"))
                                 .clicked()
                         {
                             remove_tab_idx = Some(cur_idx);
@@ -3032,10 +3151,11 @@ impl eframe::App for DscApp {
                             }
                             if n > 0 {
                                 self.reset_plots = true;
-                                self.status_msg = format!(
-                                    "Added {n} sample scan(s) to '{}'.",
-                                    self.active_overlay_tab_name()
-                                );
+                                let tname = self.active_overlay_tab_name();
+                                self.status_msg = match lang {
+                                    Lang::En => format!("Added {n} sample scan(s) to '{tname}'."),
+                                    Lang::Pl => format!("Dodano skany próbki ({n}) do '{tname}'."),
+                                };
                             }
                         }
                         if ui
@@ -3066,10 +3186,11 @@ impl eframe::App for DscApp {
                             }
                             if n > 0 {
                                 self.reset_plots = true;
-                                self.status_msg = format!(
-                                    "Added {n} buffer scan(s) to '{}'.",
-                                    self.active_overlay_tab_name()
-                                );
+                                let tname = self.active_overlay_tab_name();
+                                self.status_msg = match lang {
+                                    Lang::En => format!("Added {n} buffer scan(s) to '{tname}'."),
+                                    Lang::Pl => format!("Dodano skany buforu ({n}) do '{tname}'."),
+                                };
                             }
                         }
                         if ui
@@ -3161,10 +3282,19 @@ impl eframe::App for DscApp {
                     } else {
                         None
                     };
-                    let y_lbl = if sub_first {
-                        tr(lang, "ΔSignal (vs 1st)", "ΔSygnał (wzgl. 1.)")
-                    } else {
-                        tr(lang, "Signal + Offset", "Sygnał + Przesunięcie")
+                    let any_vis = self.overlay_tabs[tidx].curves.iter().any(|c| c.visible);
+                    let all_molar_j = any_vis
+                        && self.overlay_tabs[tidx]
+                            .curves
+                            .iter()
+                            .filter(|c| c.visible)
+                            .all(|c| c.y_unit_label == "J/(mol·K)");
+                    let ov_scale = if all_molar_j { 1e-3 } else { 1.0 };
+                    let y_lbl = match (sub_first, all_molar_j) {
+                        (true, true) => tr(lang, "ΔCp [kJ/(mol·K)]", "ΔCp [kJ/(mol·K)]"),
+                        (false, true) => tr(lang, "Cp [kJ/(mol·K)]", "Cp [kJ/(mol·K)]"),
+                        (true, false) => tr(lang, "ΔSignal (vs 1st)", "ΔSygnał (wzgl. 1.)"),
+                        (false, false) => tr(lang, "Signal + Offset", "Sygnał + Przes."),
                     };
 
                     make_dsc_plot("overlay_plot", self.reset_plots, true)
@@ -3185,14 +3315,14 @@ impl eframe::App for DscApp {
                                         for (&t, &v) in c.temp_c.iter().zip(c.y.iter()) {
                                             if let Some(rv) = interp_sorted(rx, ry, t) {
                                                 ox.push(t);
-                                                oy.push((v - rv) + c.y_offset);
+                                                oy.push(((v - rv) + c.y_offset) * ov_scale);
                                             }
                                         }
                                         (ox, oy)
                                     } else {
                                         (
                                             c.temp_c.clone(),
-                                            c.y.iter().map(|&v| v + c.y_offset).collect(),
+                                            c.y.iter().map(|&v| (v + c.y_offset) * ov_scale).collect(),
                                         )
                                     };
                                 if tx.len() < 2 {
@@ -3214,7 +3344,7 @@ impl eframe::App for DscApp {
                             egui::RichText::new(tr(
                                 lang,
                                 "No curves in this tab yet. Use '+ All samples', '+ All buffers', 'Add file(s)...', or '+ Overlay' from Project / CSC Explorer.",
-                                "Brak krzywych w tej karcie. Użyj '+ Wszystkie próbki', '+ Wszystkie bufory', 'Dodaj plik(i)...' lub '+ Nakładka' z Eksploratora projektu / CSC.",
+                                "Brak krzywych w tej karcie. Użyj '+ Wszystkie próbki', '+ Wszystkie bufory', 'Dodaj plik(i)...' lub '+ Porównanie' z Eksploratora projektu / CSC.",
                             ))
                             .weak(),
                         );
@@ -3352,11 +3482,11 @@ impl eframe::App for DscApp {
                                     action_import_to_project = true;
                                 }
                                 if ui
-                                    .button(tr(lang, "+ Heating -> Overlay", "+ Grzanie -> Nakładka"))
+                                    .button(tr(lang, "+ Heating -> Overlay", "+ Grzanie -> Porównanie"))
                                     .on_hover_text(tr(
                                         lang,
                                         "Add all heating scans from the selected folder (or all folders) to the active Overlay tab",
-                                        "Dodaj wszystkie skany grzania z wybranego katalogu (lub całości) do aktywnej karty Nakładki",
+                                        "Dodaj wszystkie skany grzania z wybranego katalogu (lub całości) do aktywnej karty Porównania",
                                     ))
                                     .clicked()
                                 {
@@ -3464,7 +3594,7 @@ impl eframe::App for DscApp {
                                                 if ui.small_button(tr(lang, "Buffer", "Bufor")).clicked() {
                                                     action_load_buffer = Some(idx);
                                                 }
-                                                if ui.small_button(tr(lang, "+ Overlay", "+ Nakładka")).clicked() {
+                                                if ui.small_button(tr(lang, "+ Overlay", "+ Porównanie")).clicked() {
                                                     action_add_overlay = Some(idx);
                                                 }
                                             });
@@ -3547,12 +3677,12 @@ impl eframe::App for DscApp {
                     self.active_tab = ViewTab::Overlay;
                     self.reset_plots = true;
                     let idx = self.ensure_active_overlay_tab();
-                    self.status_msg = format!(
-                        "Added '{}' to '{}' ({} total).",
-                        scan.label,
-                        self.overlay_tabs[idx].name,
-                        self.overlay_tabs[idx].curves.len()
-                    );
+                    let tname = self.overlay_tabs[idx].name.clone();
+                    let n_tot = self.overlay_tabs[idx].curves.len();
+                    self.status_msg = match self.lang {
+                        Lang::En => format!("Added '{}' to '{tname}' ({n_tot} total).", scan.label),
+                        Lang::Pl => format!("Dodano '{}' do '{tname}' (łącznie: {n_tot}).", scan.label),
+                    };
                 }
             }
             if action_add_folder_heating_overlay {
@@ -3580,11 +3710,12 @@ impl eframe::App for DscApp {
                     self.active_tab = ViewTab::Overlay;
                     self.reset_plots = true;
                     let idx = self.ensure_active_overlay_tab();
-                    self.status_msg = format!(
-                        "Added {n} scan(s) from .csc to '{}' ({} total).",
-                        self.overlay_tabs[idx].name,
-                        self.overlay_tabs[idx].curves.len()
-                    );
+                    let tname = self.overlay_tabs[idx].name.clone();
+                    let n_tot = self.overlay_tabs[idx].curves.len();
+                    self.status_msg = match self.lang {
+                        Lang::En => format!("Added {n} scan(s) from .csc to '{tname}' ({n_tot} total)."),
+                        Lang::Pl => format!("Dodano skany z .csc ({n}) do '{tname}' (łącznie: {n_tot})."),
+                    };
                 }
             }
             if action_import_results {
@@ -3777,12 +3908,12 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.4.0 — Analizator kalorymetrii DSC / Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.4.1 — Analizator kalorymetrii DSC / Calorimetry Analyzer"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "DSC Toolbox 2.4.0",
+        "DSC Toolbox 2.4.1",
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, true);

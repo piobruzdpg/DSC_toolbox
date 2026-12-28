@@ -72,6 +72,10 @@ pub struct AnalysisRecord {
     pub rate_c_min: String,
     pub num_residues: String,
     pub q_water: String,
+    #[serde(default)]
+    pub use_psv: bool,
+    #[serde(default = "default_psv")]
+    pub psv_ml_g: String,
     pub t_min: String,
     pub t_max: String,
     pub baseline_method: BaselineMethod,
@@ -164,6 +168,10 @@ pub struct DscProjectFile {
     pub rate_c_min: String,
     pub num_residues: String,
     pub q_water: String,
+    #[serde(default)]
+    pub use_psv: bool,
+    #[serde(default = "default_psv")]
+    pub psv_ml_g: String,
     /// Legacy v2.2.0 single-overlay list (migrated to `overlay_tabs[0]` on load).
     #[serde(default)]
     pub overlay_curves: Vec<OverlayCurve>,
@@ -171,6 +179,10 @@ pub struct DscProjectFile {
 
 fn default_project_name() -> String {
     "Untitled Project".into()
+}
+
+fn default_psv() -> String {
+    "0.73".into()
 }
 
 fn finite_opt(v: Option<f64>) -> Option<f64> {
@@ -336,6 +348,10 @@ pub struct SessionState {
     pub rate_c_min: String,
     pub num_residues: String,
     pub q_water: String,
+    #[serde(default)]
+    pub use_psv: bool,
+    #[serde(default = "default_psv")]
+    pub psv_ml_g: String,
     pub t_min: String,
     pub t_max: String,
     pub baseline_method: BaselineMethod,
@@ -396,7 +412,7 @@ pub fn save_full_report(
         let f = File::create(format!("{p_str}_Summary.csv")).map_err(|e| e.to_string())?;
         let mut w = BufWriter::new(f);
         writeln!(w, "Key,Value").map_err(|e| e.to_string())?;
-        writeln!(w, "Software,DSC Toolbox 2.4.0").map_err(|e| e.to_string())?;
+        writeln!(w, "Software,DSC Toolbox 2.4.1").map_err(|e| e.to_string())?;
         writeln!(w, "Date,{}", Local::now().format("%Y-%m-%d %H:%M:%S"))
             .map_err(|e| e.to_string())?;
         writeln!(w, "Sample,{}", csv_escape(sample_label)).map_err(|e| e.to_string())?;
@@ -567,6 +583,8 @@ mod tests {
                 rate_c_min: "1.0".into(),
                 num_residues: "129".into(),
                 q_water: "16.0".into(),
+                use_psv: false,
+                psv_ml_g: "0.73".into(),
                 t_min: "35.0".into(),
                 t_max: "90.0".into(),
                 baseline_method: BaselineMethod::SigmoidalProgress,
@@ -637,6 +655,8 @@ mod tests {
             rate_c_min: "1.0".into(),
             num_residues: "129".into(),
             q_water: "16.0".into(),
+            use_psv: false,
+            psv_ml_g: "0.73".into(),
             overlay_curves: Vec::new(),
         };
         let tmp = std::env::temp_dir().join("dsc_toolbox_roundtrip_test.dscproj");

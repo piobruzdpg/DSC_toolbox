@@ -13,6 +13,7 @@ pub enum BaselineMethod {
 }
 
 impl BaselineMethod {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         self.label_i18n(crate::i18n::Lang::En)
     }
@@ -178,6 +179,29 @@ pub fn convert_to_molar_cp(
     let rate_k_s = rate_c_min / 60.0;
     let scale = watts_factor / (rate_k_s * moles);
     Ok(signal.iter().map(|&v| v * scale).collect())
+}
+
+/// Apply partial specific volume (PSV) displaced-water correction to absolute molar Cp:
+/// `offset = MW [g/mol] * PSV [mL/g] * (Cp_H2O * rho_H2O ≈ 4.184 J/(mL·K))`.
+/// Shifts `cp_molar`, `baseline`, `pre_line`, and `post_line` uniformly; leaves
+/// `cp_excess`, `ΔCp`, `ΔH_cal`, `ΔH_vH`, `Tm`, and `CU` unchanged.
+pub fn apply_psv_correction(data: &mut ProcessedData, mol_weight_kda: f64, psv_ml_g: f64) {
+    if !mol_weight_kda.is_finite() || !psv_ml_g.is_finite() || mol_weight_kda <= 0.0 || psv_ml_g <= 0.0 {
+        return;
+    }
+    let offset = (mol_weight_kda * 1000.0) * psv_ml_g * 4.184;
+    for v in &mut data.cp_molar {
+        *v += offset;
+    }
+    for v in &mut data.baseline {
+        *v += offset;
+    }
+    for v in &mut data.pre_line {
+        *v += offset;
+    }
+    for v in &mut data.post_line {
+        *v += offset;
+    }
 }
 
 pub fn cumulative_trapezoid(x: &[f64], y: &[f64]) -> Vec<f64> {
@@ -511,4 +535,39 @@ pub fn estimate_cold_denaturation(
         prev_g = g;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psv_correction_shifts_absolute_cp_without_changing_excess() {
+        let mut data = ProcessedData {
+            temp_sub: vec![20.0, 50.0, 80.0],
+            sig_sub: vec![0.0, 1.0, 0.0],
+            temp_cp: vec![20.0, 50.0, 80.0],
+            cp_molar: vec![1000.0, 2000.0, 1500.0],
+            baseline: vec![1000.0, 1250.0, 1500.0],
+            cp_excess: vec![0.0, 750.0, 0.0],
+            pre_line: vec![1000.0, 1000.0, 1000.0],
+            post_line: vec![1500.0, 1500.0, 1500.0],
+            thermo: ThermoSummary {
+                tm_c: 50.0,
+                cp_max_j_molk: 750.0,
+                delta_h_cal_j_mol: 100_000.0,
+                delta_h_vh_j_mol: 100_000.0,
+                cooperativity_ratio: 1.0,
+                delta_cp_j_molk: 500.0,
+                delta_s_tm_j_molk: 300.0,
+                t_cold_c: None,
+            },
+        };
+        let expected_shift = 14.307 * 1000.0 * 0.703 * 4.184;
+        apply_psv_correction(&mut data, 14.307, 0.703);
+        assert!((data.cp_molar[0] - (1000.0 + expected_shift)).abs() < 1e-6);
+        assert!((data.baseline[1] - (1250.0 + expected_shift)).abs() < 1e-6);
+        assert!((data.cp_excess[1] - 750.0).abs() < 1e-12);
+        assert!((data.post_line[0] - data.pre_line[0] - 500.0).abs() < 1e-6);
+    }
 }

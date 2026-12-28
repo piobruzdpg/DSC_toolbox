@@ -4,7 +4,7 @@ use std::path::Path;
 use eframe::egui;
 use rfd::FileDialog;
 
-use crate::i18n::{dir_label, tr};
+use crate::i18n::{dir_label, tr, Lang};
 use crate::io_export::{AnalysisRecord, OverlayCurve, ProjectScanRecord};
 use crate::models::{eval_components, eval_model, FitResult};
 use crate::readers::{read_dsc_or_ascii, RawScan};
@@ -150,6 +150,8 @@ impl DscApp {
             rate_c_min: self.rate_c_min_str.clone(),
             num_residues: self.num_residues_str.clone(),
             q_water: self.q_water_str.clone(),
+            use_psv: self.use_psv,
+            psv_ml_g: self.psv_ml_g_str.clone(),
             t_min: self.t_min_str.clone(),
             t_max: self.t_max_str.clone(),
             baseline_method: self.baseline_method,
@@ -234,6 +236,8 @@ impl DscApp {
         self.rate_c_min_str = rec.rate_c_min;
         self.num_residues_str = rec.num_residues;
         self.q_water_str = rec.q_water;
+        self.use_psv = rec.use_psv;
+        self.psv_ml_g_str = rec.psv_ml_g;
         self.t_min_str = rec.t_min;
         self.t_max_str = rec.t_max;
         self.baseline_method = rec.baseline_method;
@@ -318,7 +322,10 @@ impl DscApp {
             self.active_tab = ViewTab::Raw;
         }
         self.reset_plots = true;
-        self.status_msg = format!("Opened analysis '{}' in workspace.", rec.name);
+        self.status_msg = match self.lang {
+            Lang::En => format!("Opened analysis '{}' in workspace.", rec.name),
+            Lang::Pl => format!("Otwarto analizę '{}' w przestrzeni roboczej.", rec.name),
+        };
     }
 
     pub(crate) fn add_files_to_project_library_dialog(&mut self) {
@@ -375,10 +382,11 @@ impl DscApp {
             }
         }
         if added > 0 {
-            self.status_msg = format!(
-                "Added {added} scan(s) to Project Library ({} total).",
-                self.project_scans.len()
-            );
+            let total = self.project_scans.len();
+            self.status_msg = match self.lang {
+                Lang::En => format!("Added {added} scan(s) to Project Library ({total} total)."),
+                Lang::Pl => format!("Dodano skany ({added}) do biblioteki projektu (łącznie: {total})."),
+            };
         }
         if !errors.is_empty() {
             self.error_msg = Some(errors.join("\n"));
@@ -403,10 +411,11 @@ impl DscApp {
             }
         }
         self.show_project_explorer = true;
-        self.status_msg = format!(
-            "Imported {added} new scan(s) from .csc into Project Library ({} total).",
-            self.project_scans.len()
-        );
+        let total = self.project_scans.len();
+        self.status_msg = match self.lang {
+            Lang::En => format!("Imported {added} new scan(s) from .csc into Project Library ({total} total)."),
+            Lang::Pl => format!("Zaimportowano nowe skany z .csc ({added}) do biblioteki (łącznie: {total})."),
+        };
     }
 
     pub(crate) fn show_project_explorer_window(&mut self, ctx: &egui::Context) {
@@ -585,13 +594,13 @@ impl DscApp {
                                     egui::Button::new(tr(
                                         lang,
                                         "+ Folder -> Active Overlay",
-                                        "+ Katalog -> Aktywna nakładka",
+                                        "+ Katalog -> Porównanie",
                                     )),
                                 )
                                 .on_hover_text(tr(
                                     lang,
                                     "Add scans from the selected folder to the active Overlay tab (respects 'Heat only')",
-                                    "Dodaj skany z wybranego katalogu do aktywnej karty Nakładki (uwzględnia 'Tylko grzanie')",
+                                    "Dodaj skany z wybranego katalogu do aktywnej karty Porównania (uwzględnia 'Tylko grzanie')",
                                 ))
                                 .clicked()
                             {
@@ -645,7 +654,7 @@ impl DscApp {
                                     if ui
                                         .add_enabled(
                                             !a.temp_cp.is_empty() && a.temp_cp.len() == a.cp_excess.len(),
-                                            egui::Button::new(tr(lang, "+ Cp_ex -> Overlay", "+ Cp_ex -> Nakładka")),
+                                            egui::Button::new(tr(lang, "+ Cp_ex -> Overlay", "+ Cp_ex -> Porównanie")),
                                         )
                                         .clicked()
                                     {
@@ -654,7 +663,7 @@ impl DscApp {
                                     if ui
                                         .add_enabled(
                                             !a.temp_cp.is_empty() && a.temp_cp.len() == a.fit_curve.len(),
-                                            egui::Button::new(tr(lang, "+ Fit -> Overlay", "+ Fit -> Nakładka")),
+                                            egui::Button::new(tr(lang, "+ Fit -> Overlay", "+ Fit -> Porównanie")),
                                         )
                                         .clicked()
                                     {
@@ -748,7 +757,7 @@ impl DscApp {
                                             if ui.small_button(tr(lang, "Buffer", "Bufor")).clicked() {
                                                 act_load_buffer = Some(rec.id);
                                             }
-                                            if ui.small_button(tr(lang, "+ Overlay", "+ Nakładka")).clicked() {
+                                            if ui.small_button(tr(lang, "+ Overlay", "+ Porównanie")).clicked() {
                                                 act_overlay_scan = Some(rec.id);
                                             }
                                         });
@@ -811,26 +820,34 @@ impl DscApp {
         }
         if act_new_analysis {
             let id = self.capture_current_analysis(None, None);
-            self.status_msg = format!(
-                "Saved current workspace as Analysis #{id} ({} total).",
-                self.project_analyses.len()
-            );
+            let total = self.project_analyses.len();
+            self.status_msg = match lang {
+                Lang::En => format!("Saved current workspace as Analysis #{id} ({total} total)."),
+                Lang::Pl => format!("Dodano bieżący stan jako analizę #{id} (łącznie: {total})."),
+            };
         }
         if let Some(id) = act_open_analysis {
             self.open_analysis_in_workspace(id);
         }
         if let Some(id) = act_update_analysis {
             self.capture_current_analysis(Some(id), None);
-            self.status_msg = format!("Updated Analysis #{id} from current workspace.");
+            self.status_msg = match lang {
+                Lang::En => format!("Updated Analysis #{id} from current workspace."),
+                Lang::Pl => format!("Zaktualizowano analizę #{id} bieżącymi danymi."),
+            };
         }
         if let Some(id) = act_dup_analysis {
             if let Some(mut clone) = self.project_analyses.iter().find(|a| a.id == id).cloned() {
                 let new_id = self.next_analysis_id();
                 clone.id = new_id;
-                clone.name = format!("{} (copy)", clone.name);
+                let suffix = tr(lang, " (copy)", " (kopia)");
+                clone.name = format!("{}{suffix}", clone.name);
                 self.project_analyses.push(clone);
                 self.proj_selected_analysis_id = Some(new_id);
-                self.status_msg = format!("Duplicated analysis as #{new_id}.");
+                self.status_msg = match lang {
+                    Lang::En => format!("Duplicated analysis as #{new_id}."),
+                    Lang::Pl => format!("Zduplikowano analizę jako #{new_id}."),
+                };
             }
         }
         if let Some(id) = act_del_analysis {
@@ -863,11 +880,11 @@ impl DscApp {
                 self.push_overlay_curve(curve);
                 self.active_tab = ViewTab::Overlay;
                 self.reset_plots = true;
-                self.status_msg = format!(
-                    "Added '{} (Cp_ex)' to active Overlay tab '{}'.",
-                    a.name,
-                    self.active_overlay_tab_name()
-                );
+                let tname = self.active_overlay_tab_name();
+                self.status_msg = match lang {
+                    Lang::En => format!("Added '{} (Cp_ex)' to '{tname}'.", a.name),
+                    Lang::Pl => format!("Dodano '{} (Cp_ex)' do '{tname}'.", a.name),
+                };
             }
         }
         if let Some(id) = act_overlay_analysis_fit {
@@ -891,11 +908,11 @@ impl DscApp {
                 self.push_overlay_curve(curve);
                 self.active_tab = ViewTab::Overlay;
                 self.reset_plots = true;
-                self.status_msg = format!(
-                    "Added '{} (Fit)' to active Overlay tab '{}'.",
-                    a.name,
-                    self.active_overlay_tab_name()
-                );
+                let tname = self.active_overlay_tab_name();
+                self.status_msg = match lang {
+                    Lang::En => format!("Added '{} (Fit)' to '{tname}'.", a.name),
+                    Lang::Pl => format!("Dodano '{} (Fit)' do '{tname}'.", a.name),
+                };
             }
         }
         if let Some(id) = act_load_sample {
@@ -926,11 +943,11 @@ impl DscApp {
                 self.add_raw_scan_to_overlay(&sr.scan, &sr.folder);
                 self.active_tab = ViewTab::Overlay;
                 self.reset_plots = true;
-                self.status_msg = format!(
-                    "Added '{}' to Overlay tab '{}'.",
-                    sr.scan.label,
-                    self.active_overlay_tab_name()
-                );
+                let tname = self.active_overlay_tab_name();
+                self.status_msg = match lang {
+                    Lang::En => format!("Added '{}' to '{tname}'.", sr.scan.label),
+                    Lang::Pl => format!("Dodano '{}' do '{tname}'.", sr.scan.label),
+                };
             }
         }
         if let Some(id) = act_del_scan {
@@ -958,10 +975,11 @@ impl DscApp {
             if n > 0 {
                 self.active_tab = ViewTab::Overlay;
                 self.reset_plots = true;
-                self.status_msg = format!(
-                    "Added {n} scan(s) to Overlay tab '{}'.",
-                    self.active_overlay_tab_name()
-                );
+                let tname = self.active_overlay_tab_name();
+                self.status_msg = match lang {
+                    Lang::En => format!("Added {n} scan(s) to '{tname}'."),
+                    Lang::Pl => format!("Dodano skany ({n}) do '{tname}'."),
+                };
             }
         }
     }
