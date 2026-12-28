@@ -18,7 +18,7 @@ use models::{default_guess_and_bounds, eval_components, eval_model, fit_model, F
 use processing::{
     downsample_lttb, gibbs_helmholtz, process_scan, BaselineConfig, BaselineMethod, ProcessedData,
 };
-use readers::csc_project::{read_csc_project, CscProject};
+use readers::csc_project::{parse_conc_hint_from_name, read_csc_project, CscProject};
 use readers::{read_dsc_or_ascii, RawScan, SignalUnit, TempUnit};
 
 const MAX_PLOT_POINTS: usize = 2500;
@@ -177,6 +177,10 @@ struct DscApp {
     rate_c_min_str: String,
     num_residues_str: String,
     q_water_str: String,
+    metadata_missing_mw: bool,
+    metadata_missing_conc: bool,
+    metadata_warning: Option<String>,
+    conc_hint_mg_ml: Option<f64>,
 
     // Processing & baseline parameters
     t_min_str: String,
@@ -240,6 +244,10 @@ impl Default for DscApp {
             rate_c_min_str: "1.0".into(),
             num_residues_str: "129".into(),
             q_water_str: "16.0".into(),
+            metadata_missing_mw: false,
+            metadata_missing_conc: false,
+            metadata_warning: None,
+            conc_hint_mg_ml: None,
             t_min_str: "35.0".into(),
             t_max_str: "90.0".into(),
             baseline_method: BaselineMethod::SigmoidalProgress,
@@ -328,22 +336,69 @@ impl DscApp {
         }
     }
 
+    fn format_compact_f64(v: f64) -> String {
+        let s = format!("{v:.4}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s.is_empty() {
+            "0".into()
+        } else {
+            s.into()
+        }
+    }
+
+    fn rebuild_metadata_warning(&mut self) {
+        let mut missing = Vec::new();
+        if self.metadata_missing_mw {
+            missing.push(format!("MW (now {} kDa)", self.mw_kda_str.trim()));
+        }
+        if self.metadata_missing_conc {
+            missing.push(format!("Conc. (now {} mg/mL)", self.conc_mg_ml_str.trim()));
+        }
+        if missing.is_empty() {
+            self.metadata_warning = None;
+            return;
+        }
+        let mut msg = format!(
+            "⚠ Missing in file: {} — verify before fitting.",
+            missing.join(", ")
+        );
+        if let Some(hint) = self.conc_hint_mg_ml {
+            msg.push_str(&format!(
+                " Name suggests ~{} mg/mL.",
+                Self::format_compact_f64(hint)
+            ));
+        }
+        self.metadata_warning = Some(msg);
+    }
+
     fn apply_metadata_from_sample(&mut self) {
         if let Some(s) = self.current_sample().cloned() {
-            if let Some(r) = s.rate_c_min {
+            if let Some(r) = s.rate_c_min.filter(|&v| v.is_finite() && v > 0.0) {
                 self.rate_c_min_str = format!("{r:.3}");
             }
-            if let Some(vol_ul) = s.cell_volume_ul {
-                if vol_ul > 1.0 {
-                    self.vol_ml_str = format!("{:.4}", vol_ul / 1000.0);
-                }
+            if let Some(vol_ul) = s.cell_volume_ul.filter(|&v| v.is_finite() && v > 1.0) {
+                self.vol_ml_str = format!("{:.4}", vol_ul / 1000.0);
             }
-            if let Some(conc) = s.conc_mg_ml {
+            if let Some(conc) = s.conc_mg_ml.filter(|&v| v.is_finite() && v > 0.0) {
                 self.conc_mg_ml_str = format!("{conc:.4}");
+                self.metadata_missing_conc = false;
+                self.conc_hint_mg_ml = None;
+            } else {
+                self.metadata_missing_conc = true;
+                self.conc_hint_mg_ml = parse_conc_hint_from_name(&s.label).or_else(|| {
+                    Path::new(&s.source_path)
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .and_then(parse_conc_hint_from_name)
+                });
             }
-            if let Some(mw) = s.mol_weight_kda {
+            if let Some(mw) = s.mol_weight_kda.filter(|&v| v.is_finite() && v > 0.0) {
                 self.mw_kda_str = format!("{mw:.4}");
+                self.metadata_missing_mw = false;
+            } else {
+                self.metadata_missing_mw = true;
             }
+            self.rebuild_metadata_warning();
             self.sample_signal_unit = s.default_unit;
         }
     }
@@ -481,10 +536,10 @@ impl DscApp {
             self.t_max_str = format!("{hi:.2}");
         }
         self.run_processing_soft(true);
-        self.status_msg = format!(
-            "Loaded sample '{}' from .csc project.",
-            entry.scan_name
-        );
+        self.status_msg = match &self.metadata_warning {
+            Some(w) => format!("Loaded sample '{}' from .csc project. | {w}", entry.scan_name),
+            None => format!("Loaded sample '{}' from .csc project.", entry.scan_name),
+        };
     }
 
     fn load_csc_entry_as_buffer(&mut self, entry_idx: usize) {
@@ -581,11 +636,15 @@ impl DscApp {
                 self.fit_result = None;
                 self.active_tab = ViewTab::Raw;
                 self.reset_plots = true;
-                self.status_msg = format!(
+                let base_msg = format!(
                     "Loaded {} ({n_scans} scans, {n_pts} pts) in {:.1} ms.",
                     path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
+                self.status_msg = match &self.metadata_warning {
+                    Some(w) => format!("{base_msg} | {w}"),
+                    None => base_msg,
+                };
             }
             Err(e) => self.error_msg = Some(e),
         }
@@ -980,7 +1039,7 @@ impl DscApp {
             return;
         };
         let state = SessionState {
-            version: "2.1.0".into(),
+            version: "2.1.1".into(),
             sample_path: self.sample_path.clone(),
             sample_scan_idx: self.sample_idx,
             buffer_path: self.buffer_path.clone(),
@@ -1042,6 +1101,10 @@ impl DscApp {
                 self.mw_kda_str = st.mw_kda;
                 self.vol_ml_str = st.vol_ml;
                 self.conc_mg_ml_str = st.conc_mg_ml;
+                self.metadata_missing_mw = false;
+                self.metadata_missing_conc = false;
+                self.metadata_warning = None;
+                self.conc_hint_mg_ml = None;
                 self.rate_c_min_str = st.rate_c_min;
                 self.num_residues_str = st.num_residues;
                 self.q_water_str = st.q_water;
@@ -1159,12 +1222,12 @@ impl eframe::App for DscApp {
                 });
         }
         if self.show_about {
-            egui::Window::new("About DSC Toolbox 2.0")
+            egui::Window::new("About DSC Toolbox 2.1.1")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.1.0 (Rust Edition)").strong());
+                    ui.label(egui::RichText::new("DSC Toolbox v2.1.1 (Rust Edition)").strong());
                     ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), & ASCII");
                     ui.label("Models: Two-State, Two-State+ΔCp, 2×/3× Deconvolution, Irreversible, Lumry–Eyring, Zimm–Bragg");
                     ui.add_space(4.0);
@@ -1201,7 +1264,7 @@ impl eframe::App for DscApp {
             .min_width(275.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("DSC Toolbox 2.0");
+                    ui.heading("DSC Toolbox 2.1.1");
                     ui.separator();
 
                     // 1. Data Loading
@@ -1366,13 +1429,28 @@ impl eframe::App for DscApp {
                         .show(ui, |ui| {
                             egui::Grid::new("exp_params_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                                 ui.label("MW [kDa]:");
-                                ui.add(egui::TextEdit::singleline(&mut self.mw_kda_str).desired_width(80.0));
+                                if ui
+                                    .add(egui::TextEdit::singleline(&mut self.mw_kda_str).desired_width(80.0))
+                                    .changed()
+                                    && self.metadata_missing_mw
+                                {
+                                    self.metadata_missing_mw = false;
+                                    self.rebuild_metadata_warning();
+                                }
                                 ui.end_row();
                                 ui.label("Cell vol. [mL]:");
                                 ui.add(egui::TextEdit::singleline(&mut self.vol_ml_str).desired_width(80.0));
                                 ui.end_row();
                                 ui.label("Conc. [mg/mL]:");
-                                ui.add(egui::TextEdit::singleline(&mut self.conc_mg_ml_str).desired_width(80.0));
+                                if ui
+                                    .add(egui::TextEdit::singleline(&mut self.conc_mg_ml_str).desired_width(80.0))
+                                    .changed()
+                                    && (self.metadata_missing_conc || self.conc_hint_mg_ml.is_some())
+                                {
+                                    self.metadata_missing_conc = false;
+                                    self.conc_hint_mg_ml = None;
+                                    self.rebuild_metadata_warning();
+                                }
                                 ui.end_row();
                                 ui.label("Rate [°C/min]:");
                                 ui.add(egui::TextEdit::singleline(&mut self.rate_c_min_str).desired_width(80.0));
@@ -1384,7 +1462,31 @@ impl eframe::App for DscApp {
                                 ui.add(egui::TextEdit::singleline(&mut self.q_water_str).desired_width(80.0));
                                 ui.end_row();
                             });
-                            if ui.small_button("Reload metadata from .dsc").clicked() {
+                            if let Some(ref warn) = self.metadata_warning {
+                                let color = if self.dark_mode {
+                                    egui::Color32::from_rgb(240, 185, 70)
+                                } else {
+                                    egui::Color32::from_rgb(165, 95, 0)
+                                };
+                                ui.add_space(3.0);
+                                ui.label(egui::RichText::new(warn).small().color(color));
+                            }
+                            if let Some(hint) = self.conc_hint_mg_ml {
+                                let lbl = format!(
+                                    "Use {} mg/mL from name",
+                                    Self::format_compact_f64(hint)
+                                );
+                                if ui.small_button(lbl).clicked() {
+                                    self.conc_mg_ml_str = Self::format_compact_f64(hint);
+                                    self.metadata_missing_conc = false;
+                                    self.conc_hint_mg_ml = None;
+                                    self.rebuild_metadata_warning();
+                                    if self.processed.is_some() {
+                                        self.run_processing_soft(false);
+                                    }
+                                }
+                            }
+                            if ui.small_button("Reload metadata from file").clicked() {
                                 self.apply_metadata_from_sample();
                             }
                         });
@@ -2462,12 +2564,12 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.1.0 — Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.1.1 — Calorimetry Analyzer"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "DSC Toolbox 2.0",
+        "DSC Toolbox 2.1.1",
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, true);

@@ -47,8 +47,8 @@ All models feature **draggable `p0` controls (`DragValue`)**, **live `p0` previe
 
 ### Precompiled macOS Apps (Releases)
 Download the matching archive from [Releases](https://github.com/piobruzdpg/DSC_toolbox/releases):
-- **Apple Silicon (M1–M4):** `DSC_Toolbox_2.0.0_macOS_AppleSilicon_arm64.zip`
-- **Intel Mac:** `DSC_Toolbox_2.0.0_macOS_Intel_x86_64.zip`
+- **Apple Silicon (M1–M4):** `DSC_Toolbox_2.1.1_macOS_AppleSilicon_arm64.zip`
+- **Intel Mac:** `DSC_Toolbox_2.1.1_macOS_Intel_x86_64.zip`
 
 Because the apps are ad-hoc signed rather than notarized, if macOS Gatekeeper blocks the first launch run:
 ```bash

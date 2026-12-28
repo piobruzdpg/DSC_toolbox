@@ -7,11 +7,13 @@
 //!     - `treeFoldersx`: `[FolderID, Name, ChildItemID]`
 //!     - `treeItemsx`: `[ItemID, Name, Type, FolderID, Value]`
 //!     - `<table_name>`: `[temp(°C), power, time(seconds), pressure(A), scan rate(°C/min), AnalysisData]`
-//!     - `<table_name>KVP`: `[Key, Value]` (metadata + `lastPre*`/`lastPost*`/`lastTmax`/`lastEnthalpy`/`lastEntropy`)
+//!     - `<table_name>KVP`: `[Key, Value]` (metadata + `lastPre*`/`lastPost*`/`lastTmax`/`lastEnthalpy`/`lastEntropy` + optional `dscConverter`)
 //!     - `<table_name>CONST`: `[Key, Value]` (`Volume`, `Mass`, `Conc`, `MW`, `PSV`, `CalUnits`)
 //!     - `<table_name>FIT`: `[X, Y, Residual, Excluded]` (optional saved fitted curve)
 //!
-//! Huge internal GUI blobs inside `*KVP` (e.g., 5+ MB `Baseline`/`dscConverter`) are skipped
+//! When `*CONST` lacks conversion parameters, falls back to the embedded
+//! `CSC.DSCAnalysis.DSCConverterSettings` MS-NRBF blob inside `KVP["dscConverter"]`.
+//! Huge internal GUI blobs inside `*KVP` (e.g., 5+ MB `Baseline`) are skipped
 //! without allocating strings so even 20+ MB `.csc` projects load in a fraction of a second.
 
 use std::collections::HashMap;
@@ -24,6 +26,21 @@ use flate2::read::GzDecoder;
 use super::{sanitize_and_sort_asc, RawScan, SignalUnit};
 
 const MAX_RETAINED_STRING_BYTES: usize = 65_536;
+const MAX_CONVERTER_STRING_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns true for oversized KVP strings that contain a nested MS-NRBF
+/// `CSC.DSCAnalysis.DSCConverterSettings` stream (e.g., `tau-ubi-0.05.csc`
+/// stores a 165 KB `dscConverter` blob alongside a 5.6 MB `Baseline` blob).
+fn is_converter_nrbf(bytes: &[u8]) -> bool {
+    if bytes.len() > MAX_CONVERTER_STRING_BYTES || !bytes.starts_with(&[0, 1, 0, 0, 0]) {
+        return false;
+    }
+    let needle = b"DSCConverterSettings";
+    let head_len = bytes.len().min(2048);
+    bytes[..head_len]
+        .windows(needle.len())
+        .any(|w| w == needle)
+}
 
 #[derive(Debug, Clone)]
 pub struct CscFolder {
@@ -164,7 +181,7 @@ impl<'a> Cursor<'a> {
     fn read_lp_string(&mut self, max_keep: usize) -> Result<Option<String>, String> {
         let n = self.read_7bit_len()?;
         let bytes = self.read_bytes(n)?;
-        if n <= max_keep {
+        if n <= max_keep || (max_keep >= MAX_RETAINED_STRING_BYTES && is_converter_nrbf(bytes)) {
             Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
         } else {
             Ok(None)
@@ -458,6 +475,7 @@ impl NrbfStore {
         let is_al = cd.name == "System.Collections.ArrayList";
         let is_ds = cd.name == "CSC.CSCDataSet.CSCDataSet" || cd.name == "System.Data.DataSet";
         let is_dt = cd.name == "System.Data.DataTable";
+        let is_conv = cd.name == "CSC.DSCAnalysis.DSCConverterSettings";
 
         if is_al {
             let mut items_ref = None;
@@ -486,7 +504,7 @@ impl NrbfStore {
             return Ok(());
         }
 
-        if is_ds || is_dt {
+        if is_ds || is_dt || is_conv {
             let mut fields = HashMap::with_capacity(cd.members.len());
             for i in 0..cd.members.len() {
                 let v = if cd.btypes[i] == 0 {
@@ -531,6 +549,20 @@ impl NrbfStore {
     fn resolve_i32(&self, v: &Val) -> Option<i32> {
         match v {
             Val::I32(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn resolve_f64(&self, v: &Val) -> Option<f64> {
+        match v {
+            Val::F64(x) if x.is_finite() => Some(*x),
+            _ => None,
+        }
+    }
+
+    fn resolve_bool(&self, v: &Val) -> Option<bool> {
+        match v {
+            Val::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -647,6 +679,122 @@ fn parse_kv_map(store: &NrbfStore, ds_fields: &HashMap<String, Val>, idx: usize,
         }
     }
     map
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConverterSettings {
+    volume_ml: Option<f64>,
+    conc_mg_ml: Option<f64>,
+    mw_kda: Option<f64>,
+    cal_units: Option<bool>,
+}
+
+/// NanoAnalyze stores nested MS-NRBF byte streams inside `KVP["dscConverter"]`
+/// by mapping each raw byte `0x00..=0xFF` to the matching Latin-1 Unicode scalar
+/// (UTF-8 encoded inside the outer .NET string).
+fn decode_latin1_bytes(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        if code > 0xFF {
+            return None;
+        }
+        out.push(code as u8);
+    }
+    Some(out)
+}
+
+fn parse_dsc_converter_settings(s: &str) -> Option<ConverterSettings> {
+    let bytes = decode_latin1_bytes(s)?;
+    if bytes.len() < 17 || bytes[0] != 0 {
+        return None;
+    }
+    let store = NrbfStore::parse(&bytes, false, 4096).ok()?;
+    let fields = store.objs.values().find_map(|o| match o {
+        Obj::GenericObj { class_name, fields }
+            if class_name == "CSC.DSCAnalysis.DSCConverterSettings" =>
+        {
+            Some(fields)
+        }
+        _ => None,
+    })?;
+
+    let pos = |k: &str| {
+        fields
+            .get(k)
+            .and_then(|v| store.resolve_f64(v))
+            .filter(|&x| x > 0.0)
+    };
+    let volume_ml = pos("p_volume");
+    let mass_mg = pos("p_mass");
+    let conc_mg_ml = pos("p_concentration").or_else(|| match (mass_mg, volume_ml) {
+        (Some(m), Some(v)) => Some(m / v),
+        _ => None,
+    });
+    let mw_kda = pos("p_molecularWeight");
+    let cal_units = fields.get("p_bCalUnits").and_then(|v| store.resolve_bool(v));
+
+    Some(ConverterSettings {
+        volume_ml,
+        conc_mg_ml,
+        mw_kda,
+        cal_units,
+    })
+}
+
+/// Extract a concentration hint (in mg/mL) from a filename or scan label
+/// such as `2021.03.09.-woda-2mgmlpepk.dsc` or `bufor_oct-4mgmLpepK.dsc`.
+/// Intended strictly as a user-visible suggestion, never as silent auto-fill.
+pub fn parse_conc_hint_from_name(name: &str) -> Option<f64> {
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("mg") {
+        let mg_idx = search_from + rel;
+        search_from = mg_idx + 2;
+
+        // Verify "ml" follows after an optional separator ('/', ' ', '_', '-')
+        let mut after_mg = mg_idx + 2;
+        if after_mg < bytes.len() && matches!(bytes[after_mg], b'/' | b' ' | b'_' | b'-') {
+            after_mg += 1;
+        }
+        if after_mg + 2 > bytes.len() || &bytes[after_mg..after_mg + 2] != b"ml" {
+            continue;
+        }
+
+        // Skip optional separator immediately before "mg"
+        let mut end = mg_idx;
+        if end > 0 && matches!(bytes[end - 1], b' ' | b'_' | b'-') {
+            end -= 1;
+        }
+        // Scan backwards for number (digits with at most one '.' or ',')
+        let mut start = end;
+        let mut seen_sep = false;
+        let mut seen_digit = false;
+        while start > 0 {
+            let b = bytes[start - 1];
+            if b.is_ascii_digit() {
+                seen_digit = true;
+                start -= 1;
+            } else if (b == b'.' || b == b',') && !seen_sep && seen_digit {
+                seen_sep = true;
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if !seen_digit {
+            continue;
+        }
+        // Trim leading '.' or ',' (e.g. ".2mgml" unlikely, keep only if followed by digit)
+        let num_str = lower[start..end].replace(',', ".");
+        if let Ok(val) = num_str.parse::<f64>() {
+            if val.is_finite() && val > 0.0 && val <= 500.0 {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 fn opt_f64(map: &HashMap<String, String>, key: &str) -> Option<f64> {
@@ -802,6 +950,11 @@ pub fn read_csc_project<P: AsRef<Path>>(path: P) -> Result<CscProject, String> {
                     .map(|&(ki, kr, _)| parse_kv_map(&store, ds_fields, ki, kr))
                     .unwrap_or_default();
 
+                // Fallback conversion settings embedded inside KVP["dscConverter"]
+                let conv = kvp
+                    .get("dscConverter")
+                    .and_then(|s| parse_dsc_converter_settings(s));
+
                 let is_heating = kvp
                     .get("bIsHeating")
                     .map(|s| s.eq_ignore_ascii_case("true"))
@@ -809,13 +962,20 @@ pub fn read_csc_project<P: AsRef<Path>>(path: P) -> Result<CscProject, String> {
                 let rate = opt_f64(&kvp, "ScanRate");
                 let lower_temp = opt_f64(&kvp, "LowerTemp");
                 let upper_temp = opt_f64(&kvp, "UpperTemp");
-                // In NanoAnalyze KVP, cellVolume is in mL (e.g. 0.3) -> store as µL in RawScan
-                let vol_ml = opt_f64(&const_map, "Volume").or_else(|| opt_f64(&kvp, "cellVolume"));
+                // In NanoAnalyze CONST/DSCConverterSettings/KVP, volume is in mL (e.g. 0.299/0.3) -> store as µL in RawScan
+                let vol_ml = opt_f64(&const_map, "Volume")
+                    .filter(|&v| v > 0.0)
+                    .or_else(|| conv.as_ref().and_then(|c| c.volume_ml))
+                    .or_else(|| opt_f64(&kvp, "cellVolume").filter(|&v| v > 0.0));
                 let cell_volume_ul = vol_ml.map(|v| if v < 5.0 { v * 1000.0 } else { v });
-                let conc_mg_ml =
-                    opt_f64(&const_map, "Conc").or_else(|| opt_f64(&kvp, "concentration"));
-                let mol_weight_kda =
-                    opt_f64(&const_map, "MW").or_else(|| opt_f64(&kvp, "molWeight"));
+                let conc_mg_ml = opt_f64(&const_map, "Conc")
+                    .filter(|&v| v > 0.0)
+                    .or_else(|| conv.as_ref().and_then(|c| c.conc_mg_ml))
+                    .or_else(|| opt_f64(&kvp, "concentration").filter(|&v| v > 0.0));
+                let mol_weight_kda = opt_f64(&const_map, "MW")
+                    .filter(|&v| v > 0.0)
+                    .or_else(|| conv.as_ref().and_then(|c| c.mw_kda))
+                    .or_else(|| opt_f64(&kvp, "molWeight").filter(|&v| v > 0.0));
                 let comment = kvp.get("comments").cloned().unwrap_or_default();
 
                 let last_pre_range = match (
@@ -838,6 +998,7 @@ pub fn read_csc_project<P: AsRef<Path>>(path: P) -> Result<CscProject, String> {
                 let cal_units = const_map
                     .get("CalUnits")
                     .map(|s| s.eq_ignore_ascii_case("true"))
+                    .or_else(|| conv.as_ref().and_then(|c| c.cal_units))
                     .unwrap_or(false);
 
                 // Read optional saved FIT table
@@ -921,4 +1082,108 @@ pub fn read_csc_project<P: AsRef<Path>>(path: P) -> Result<CscProject, String> {
         folders,
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_lp_str(out: &mut Vec<u8>, s: &str) {
+        let mut n = s.len();
+        loop {
+            let mut b = (n & 0x7F) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn build_mock_converter_nrbf(vol: f64, conc: f64, mass: f64, mw: f64, cal_units: bool) -> String {
+        let mut b = Vec::new();
+        // SerializedStreamHeader (record 0)
+        b.push(0);
+        b.extend_from_slice(&1i32.to_le_bytes()); // rootId
+        b.extend_from_slice(&(-1i32).to_le_bytes()); // headerId
+        b.extend_from_slice(&1i32.to_le_bytes()); // major
+        b.extend_from_slice(&0i32.to_le_bytes()); // minor
+
+        // ClassWithMembersAndTypes (record 4)
+        b.push(4);
+        b.extend_from_slice(&1i32.to_le_bytes()); // oid
+        push_lp_str(&mut b, "CSC.DSCAnalysis.DSCConverterSettings");
+        let members = [
+            "p_bCalUnits",
+            "p_volume",
+            "p_concentration",
+            "p_mass",
+            "p_molecularWeight",
+        ];
+        b.extend_from_slice(&(members.len() as i32).to_le_bytes());
+        for m in members {
+            push_lp_str(&mut b, m);
+        }
+        // BinaryTypeEnum::Primitive (0) for all 5 fields
+        b.extend_from_slice(&[0u8; 5]);
+        // PrimitiveTypeEnum: Boolean(1), Double(6) x4
+        b.extend_from_slice(&[1, 6, 6, 6, 6]);
+        // Field values
+        b.push(if cal_units { 1 } else { 0 });
+        b.extend_from_slice(&vol.to_le_bytes());
+        b.extend_from_slice(&conc.to_le_bytes());
+        b.extend_from_slice(&mass.to_le_bytes());
+        b.extend_from_slice(&mw.to_le_bytes());
+        // MessageEnd (record 11)
+        b.push(11);
+
+        // Encode raw bytes as Latin-1 chars inside Rust String (same as .NET UTF-8 wrapping)
+        b.into_iter().map(|byte| byte as char).collect()
+    }
+
+    #[test]
+    fn parses_converter_settings_values_and_mass_fallback() {
+        let blob = build_mock_converter_nrbf(0.299, 1.51793, 0.45386107, 8.565, true);
+        let parsed = parse_dsc_converter_settings(&blob).expect("should parse");
+        assert!((parsed.volume_ml.unwrap() - 0.299).abs() < 1e-12);
+        assert!((parsed.conc_mg_ml.unwrap() - 1.51793).abs() < 1e-12);
+        assert!((parsed.mw_kda.unwrap() - 8.565).abs() < 1e-12);
+        assert_eq!(parsed.cal_units, Some(true));
+
+        let by_mass = build_mock_converter_nrbf(0.3, f64::NAN, 0.6, 5.0, false);
+        let p2 = parse_dsc_converter_settings(&by_mass).expect("should parse mass fallback");
+        assert!((p2.conc_mg_ml.unwrap() - 2.0).abs() < 1e-12);
+        assert!((p2.mw_kda.unwrap() - 5.0).abs() < 1e-12);
+        assert_eq!(p2.cal_units, Some(false));
+
+        let empty = build_mock_converter_nrbf(0.3, f64::NAN, f64::NAN, f64::NAN, false);
+        let p3 = parse_dsc_converter_settings(&empty).expect("should parse NaNs");
+        assert_eq!(p3.volume_ml, Some(0.3));
+        assert_eq!(p3.conc_mg_ml, None);
+        assert_eq!(p3.mw_kda, None);
+
+        // Oversized (>64 KB) converter blob must still be recognized by is_converter_nrbf
+        let mut padded_blob = blob.clone();
+        padded_blob.push_str(&"x".repeat(170_000));
+        assert!(is_converter_nrbf(&decode_latin1_bytes(&padded_blob).unwrap()));
+        let mut fake_baseline = vec![0u8, 1, 0, 0, 0];
+        fake_baseline.extend_from_slice(b"BaselineData");
+        fake_baseline.resize(170_000, b'x');
+        assert!(!is_converter_nrbf(&fake_baseline));
+    }
+
+    #[test]
+    fn extracts_conc_hints_from_filenames() {
+        assert_eq!(parse_conc_hint_from_name("2021.03.09.-woda-2mgmlpepk.dsc"), Some(2.0));
+        assert_eq!(parse_conc_hint_from_name("2021.03.18-bufor_oct-4mgmLpepK.dsc"), Some(4.0));
+        assert_eq!(parse_conc_hint_from_name("lysozyme_1.5_mg_ml.dsc"), Some(1.5));
+        assert_eq!(parse_conc_hint_from_name("sample 1,25 mg/mL.txt"), Some(1.25));
+        assert_eq!(parse_conc_hint_from_name("tau-ubi-0.05.csc"), None);
+        assert_eq!(parse_conc_hint_from_name("20201125-lizozym-woda.dsc"), None);
+        assert_eq!(parse_conc_hint_from_name("no_number_mgml.dsc"), None);
+    }
 }
