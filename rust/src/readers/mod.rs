@@ -1,4 +1,5 @@
 pub mod ascii;
+pub mod csc_project;
 pub mod dsc_nrbf;
 
 use std::path::Path;
@@ -159,11 +160,7 @@ pub fn read_dsc_or_ascii<P: AsRef<Path>>(
     if ext == "dsc" {
         dsc_nrbf::read_nano_dsc(p)
     } else if ext == "csc" {
-        Err(
-            "Files with .csc extension are NanoAnalyze project sessions (System.Data.DataSet). \
-             Please open the raw .dsc measurement files directly — all scans and metadata are read natively."
-                .into(),
-        )
+        csc_project::read_csc_project(p).map(|proj| proj.entries.into_iter().map(|e| e.scan).collect())
     } else {
         ascii::read_ascii_scan(p, temp_unit_hint, signal_unit_hint).map(|s| vec![s])
     }

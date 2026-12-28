@@ -13,7 +13,7 @@ Lightweight, native **Differential Scanning Calorimetry (DSC)** analysis tool fo
 ### Native File Import
 - **TA Instruments / CSC Nano DSC (`.dsc`)**: directly decodes `gzip`-compressed `.NET BinaryFormatter (MS-NRBF)` streams (`CSC.DSCRun3Data`), listing every heating/cooling scan together with metadata (`_Rate`, `_LowerTemp`, `_UpperTemp`, `cellVolume`, `concentration`, `molWeight`, `_Pressure`, `_Time`, `_Comments`). Verified against **291 real `.dsc` files (2014–2022)** spanning up to 20 scans and 96 000+ points per file.
 - **CSV / TXT / TSV**: automatic delimiter detection (`;`, tab, `,`, whitespace, Polish decimal comma), selectable temperature (`°C` / `K`) and signal units (`nW`, `µW`, `mW`, or already-converted molar `J/(mol·K)`).
-- *(Note: `.csc` files are NanoAnalyze project sessions serialized as `System.Data.DataSet`; raw `.dsc` files carry all measurement scans directly, and DSC Toolbox saves lightweight `.json` session files instead.)*
+- **TA Instruments / CSC NanoAnalyze (`.csc`)**: directly decodes `gzip`-compressed `System.Data.DataSet` (`MS-NRBF`) project files into a dedicated **`CSC Project Explorer`** floating window (folders, all scans, saved `Tm`/`ΔH`/`ΔS`, `Pre`/`Post` ranges, `MW`/`Conc`/`Vol`, one-click load as Sample or Buffer, bulk import of saved results into the Results Table, and save to lightweight `.json` session). Verified on `tau-ubi-0.05.csc` (14 ms) and `pepk.csc` (22 MB, 34 ms).
 
 ### Processing & Model-Independent Thermodynamics
 - Buffer subtraction (linearly interpolated onto the sample temperature axis) **or** direct subtraction of another scan from the same `.dsc` file (e.g., lysozyme rescan)

@@ -18,6 +18,7 @@ use models::{default_guess_and_bounds, eval_components, eval_model, fit_model, F
 use processing::{
     downsample_lttb, gibbs_helmholtz, process_scan, BaselineConfig, BaselineMethod, ProcessedData,
 };
+use readers::csc_project::{read_csc_project, CscProject};
 use readers::{read_dsc_or_ascii, RawScan, SignalUnit, TempUnit};
 
 const MAX_PLOT_POINTS: usize = 2500;
@@ -198,6 +199,11 @@ struct DscApp {
     lo_strs: Vec<String>,
     hi_strs: Vec<String>,
 
+    // Loaded CSC project (separate explorer window)
+    csc_project: Option<CscProject>,
+    show_csc_explorer: bool,
+    csc_selected_folder_id: Option<i32>,
+
     // Computed state
     processed: Option<ProcessedData>,
     fit_result: Option<FitResult>,
@@ -251,6 +257,9 @@ impl Default for DscApp {
             p0_strs: Vec::new(),
             lo_strs: Vec::new(),
             hi_strs: Vec::new(),
+            csc_project: None,
+            show_csc_explorer: false,
+            csc_selected_folder_id: None,
             processed: None,
             fit_result: None,
             results_table: Vec::new(),
@@ -396,12 +405,154 @@ impl DscApp {
     fn open_file_dialog(title: &str) -> Option<PathBuf> {
         FileDialog::new()
             .set_title(title)
-            .add_filter("DSC & Text Files", &["dsc", "DSC", "csv", "CSV", "txt", "TXT", "tsv", "TSV"])
+            .add_filter(
+                "DSC, CSC & Text Files",
+                &["dsc", "DSC", "csc", "CSC", "csv", "CSV", "txt", "TXT", "tsv", "TSV"],
+            )
             .add_filter("All Files", &["*"])
             .pick_file()
     }
 
+    fn open_csc_dialog(&mut self) {
+        if let Some(p) = FileDialog::new()
+            .set_title("Open NanoAnalyze Project (.csc)")
+            .add_filter("NanoAnalyze Project", &["csc", "CSC"])
+            .add_filter("All Files", &["*"])
+            .pick_file()
+        {
+            self.load_csc_from_path(p);
+        }
+    }
+
+    fn load_csc_from_path(&mut self, path: PathBuf) {
+        let t0 = Instant::now();
+        match read_csc_project(&path) {
+            Ok(proj) => {
+                let nf = proj.folders.len();
+                let ne = proj.entries.len();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.status_msg = format!(
+                    "Loaded .csc project '{}' ({nf} folders, {ne} scans) in {ms:.0} ms.",
+                    proj.name
+                );
+                self.csc_project = Some(proj);
+                self.csc_selected_folder_id = None;
+                self.show_csc_explorer = true;
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn load_csc_entry_as_sample(&mut self, entry_idx: usize) {
+        let Some(entry) = self
+            .csc_project
+            .as_ref()
+            .and_then(|p| p.entries.get(entry_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let proj_path = self
+            .csc_project
+            .as_ref()
+            .map(|p| p.source_path.clone())
+            .unwrap_or_default();
+        self.sample_path = Some(proj_path);
+        self.sample_scans = vec![entry.scan];
+        self.sample_idx = 0;
+        self.use_sample_scan_as_buffer = false;
+        self.apply_metadata_from_sample();
+        self.suggest_temp_ranges_from_sample();
+        if let Some((a, b)) = entry.last_pre_range {
+            self.pre_t1_str = format!("{a:.2}");
+            self.pre_t2_str = format!("{b:.2}");
+            self.baseline_method = BaselineMethod::SigmoidalProgress;
+        }
+        if let Some((a, b)) = entry.last_post_range {
+            self.post_t1_str = format!("{a:.2}");
+            self.post_t2_str = format!("{b:.2}");
+            self.baseline_method = BaselineMethod::SigmoidalProgress;
+        }
+        if let (Some((p1, _)), Some((_, q2))) = (entry.last_pre_range, entry.last_post_range) {
+            let (s_lo, s_hi) = self.sample_scans[0].temp_bounds();
+            let lo = (p1 - 5.0).max(s_lo);
+            let hi = (q2 + 3.0).min(s_hi);
+            self.t_min_str = format!("{lo:.2}");
+            self.t_max_str = format!("{hi:.2}");
+        }
+        self.run_processing_soft(true);
+        self.status_msg = format!(
+            "Loaded sample '{}' from .csc project.",
+            entry.scan_name
+        );
+    }
+
+    fn load_csc_entry_as_buffer(&mut self, entry_idx: usize) {
+        let Some(entry) = self
+            .csc_project
+            .as_ref()
+            .and_then(|p| p.entries.get(entry_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let proj_path = self
+            .csc_project
+            .as_ref()
+            .map(|p| p.source_path.clone())
+            .unwrap_or_default();
+        self.buffer_path = Some(proj_path);
+        self.buffer_scans = vec![entry.scan];
+        self.buffer_idx = 0;
+        self.use_sample_scan_as_buffer = false;
+        if !self.sample_scans.is_empty() {
+            self.run_processing_soft(false);
+        }
+        self.status_msg = format!(
+            "Loaded buffer '{}' from .csc project.",
+            entry.scan_name
+        );
+    }
+
+    fn import_csc_saved_results(&mut self) {
+        let Some(ref proj) = self.csc_project else {
+            return;
+        };
+        let mut added = 0usize;
+        for e in &proj.entries {
+            if e.last_tm_c.is_none() && e.last_enthalpy.is_none() {
+                continue;
+            }
+            let unit_note = if e.cal_units { "cal" } else { "SI (kJ)" };
+            self.results_table.push(SavedResultRow {
+                label: format!("{} / {}", e.folder_name, e.scan_name),
+                model: format!("NanoAnalyze (.csc, {unit_note})"),
+                tm_c: e.last_tm_c.unwrap_or(f64::NAN),
+                dh_cal_kj: e.last_enthalpy.unwrap_or(f64::NAN),
+                dh_vh_kj: f64::NAN,
+                cu_ratio: f64::NAN,
+                delta_cp_kj: f64::NAN,
+                delta_s_tm_j: e.last_entropy.map(|s| s * 1000.0).unwrap_or(f64::NAN),
+                r_squared: f64::NAN,
+                rmse: f64::NAN,
+                params_summary: format!("saved_fit_pts={}", e.saved_fit_points),
+            });
+            added += 1;
+        }
+        self.active_tab = ViewTab::Table;
+        self.status_msg = format!("Imported {added} saved NanoAnalyze result row(s) into Results Table.");
+    }
+
     fn load_sample_from_path(&mut self, path: PathBuf) {
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("csc"))
+            .unwrap_or(false)
+        {
+            self.load_csc_from_path(path);
+            return;
+        }
         let t0 = Instant::now();
         match read_dsc_or_ascii(&path, self.sample_temp_unit, self.sample_signal_unit) {
             Ok(scans) => {
@@ -829,7 +980,7 @@ impl DscApp {
             return;
         };
         let state = SessionState {
-            version: "2.0.5".into(),
+            version: "2.1.0".into(),
             sample_path: self.sample_path.clone(),
             sample_scan_idx: self.sample_idx,
             buffer_path: self.buffer_path.clone(),
@@ -1013,8 +1164,8 @@ impl eframe::App for DscApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.0.5 (Rust Edition)").strong());
-                    ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc) & ASCII");
+                    ui.label(egui::RichText::new("DSC Toolbox v2.1.0 (Rust Edition)").strong());
+                    ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), & ASCII");
                     ui.label("Models: Two-State, Two-State+ΔCp, 2×/3× Deconvolution, Irreversible, Lumry–Eyring, Zimm–Bragg");
                     ui.add_space(4.0);
                     ui.label("Author: Piotr Bruździak, Gdańsk University of Technology");
@@ -1067,6 +1218,20 @@ impl eframe::App for DscApp {
                                     if let Some(p) = Self::open_file_dialog("Open Buffer Scan") {
                                         self.load_buffer_from_path(p);
                                     }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("Open .csc Project...")
+                                    .on_hover_text("Open a NanoAnalyze .csc project file in a dedicated Project Explorer window")
+                                    .clicked()
+                                {
+                                    self.open_csc_dialog();
+                                }
+                                if self.csc_project.is_some()
+                                    && ui.button("Explorer").clicked()
+                                {
+                                    self.show_csc_explorer = true;
                                 }
                             });
 
@@ -1920,6 +2085,206 @@ impl eframe::App for DscApp {
             }
             self.reset_plots = false;
         });
+
+        // Dedicated floating window for NanoAnalyze `.csc` project exploration
+        if self.show_csc_explorer && self.csc_project.is_some() {
+            let mut action_load_sample: Option<usize> = None;
+            let mut action_load_buffer: Option<usize> = None;
+            let mut action_import_results = false;
+            let mut action_save_project = false;
+            let mut close_win = false;
+
+            let title = self
+                .csc_project
+                .as_ref()
+                .map(|p| format!("CSC Project Explorer — {} ({} scans)", p.name, p.entries.len()))
+                .unwrap_or_else(|| "CSC Project Explorer".into());
+
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("csc_project_explorer_viewport"),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([1080.0, 560.0]),
+                |ctx, _class| {
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        close_win = true;
+                    }
+                    egui::TopBottomPanel::top("csc_top_bar").show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(ref proj) = self.csc_project {
+                                ui.label(egui::RichText::new(&proj.name).strong());
+                                ui.separator();
+                                ui.label(format!(
+                                    "{} folders · {} scans",
+                                    proj.folders.len(),
+                                    proj.entries.len()
+                                ));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Save Session (.json)").clicked() {
+                                    action_save_project = true;
+                                }
+                                if ui
+                                    .button("Import Saved Results -> Table")
+                                    .on_hover_text("Copy all saved NanoAnalyze Tm / dH / dS values into tab 5 Results")
+                                    .clicked()
+                                {
+                                    action_import_results = true;
+                                }
+                            });
+                        });
+                    });
+
+                    egui::SidePanel::left("csc_folders_panel")
+                        .resizable(true)
+                        .default_width(240.0)
+                        .show(ctx, |ui| {
+                            ui.label(egui::RichText::new("Folders (.dsc sources)").strong());
+                            ui.separator();
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                if let Some(ref proj) = self.csc_project {
+                                    let total = proj.entries.len();
+                                    let all_sel = self.csc_selected_folder_id.is_none();
+                                    if ui
+                                        .selectable_label(all_sel, format!("All folders ({total})"))
+                                        .clicked()
+                                    {
+                                        self.csc_selected_folder_id = None;
+                                    }
+                                    for f in &proj.folders {
+                                        let count = proj
+                                            .entries
+                                            .iter()
+                                            .filter(|e| e.folder_id == f.id)
+                                            .count();
+                                        let sel = self.csc_selected_folder_id == Some(f.id);
+                                        if ui
+                                            .selectable_label(sel, format!("{} ({count})", f.name))
+                                            .clicked()
+                                        {
+                                            self.csc_selected_folder_id = Some(f.id);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            if let Some(ref proj) = self.csc_project {
+                                egui::Grid::new("csc_entries_grid")
+                                    .striped(true)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for h in [
+                                            "Actions",
+                                            "Folder",
+                                            "Scan",
+                                            "Dir",
+                                            "Pts",
+                                            "T range [°C]",
+                                            "Rate",
+                                            "MW",
+                                            "Conc",
+                                            "Vol [mL]",
+                                            "Saved Tm",
+                                            "Saved ΔH",
+                                            "Saved ΔS",
+                                            "Fit pts",
+                                        ] {
+                                            ui.label(egui::RichText::new(h).strong());
+                                        }
+                                        ui.end_row();
+
+                                        for (idx, e) in proj.entries.iter().enumerate() {
+                                            if let Some(fid) = self.csc_selected_folder_id {
+                                                if e.folder_id != fid {
+                                                    continue;
+                                                }
+                                            }
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Sample").clicked() {
+                                                    action_load_sample = Some(idx);
+                                                }
+                                                if ui.small_button("Buffer").clicked() {
+                                                    action_load_buffer = Some(idx);
+                                                }
+                                            });
+                                            ui.label(&e.folder_name);
+                                            ui.label(&e.scan_name);
+                                            ui.label(e.scan.direction_str());
+                                            ui.label(format!("{}", e.scan.temp_c.len()));
+                                            let (t0, t1) = e.scan.temp_bounds();
+                                            ui.label(format!("{t0:.0}–{t1:.0}"));
+                                            ui.label(
+                                                e.scan
+                                                    .rate_c_min
+                                                    .map(|v| format!("{v:.2}"))
+                                                    .unwrap_or_else(|| "—".into()),
+                                            );
+                                            ui.label(
+                                                e.scan
+                                                    .mol_weight_kda
+                                                    .map(|v| format!("{v:.3}"))
+                                                    .unwrap_or_else(|| "—".into()),
+                                            );
+                                            ui.label(
+                                                e.scan
+                                                    .conc_mg_ml
+                                                    .map(|v| format!("{v:.3}"))
+                                                    .unwrap_or_else(|| "—".into()),
+                                            );
+                                            ui.label(
+                                                e.scan
+                                                    .cell_volume_ul
+                                                    .map(|v| format!("{:.3}", v / 1000.0))
+                                                    .unwrap_or_else(|| "—".into()),
+                                            );
+                                            ui.label(
+                                                e.last_tm_c
+                                                    .map(|v| format!("{v:.2}"))
+                                                    .unwrap_or_else(|| "—".into()),
+                                            );
+                                            ui.label(
+                                                e.last_enthalpy
+                                                    .map(|v| format!("{v:.2}"))
+                                                    .unwrap_or_else(|| "—".into()),
+                                            );
+                                            ui.label(
+                                                e.last_entropy
+                                                    .map(|v| format!("{v:.4}"))
+                                                    .unwrap_or_else(|| "—".into()),
+                                            );
+                                            ui.label(if e.saved_fit_points > 0 {
+                                                format!("{}", e.saved_fit_points)
+                                            } else {
+                                                "—".into()
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        });
+                    });
+                },
+            );
+
+            if close_win {
+                self.show_csc_explorer = false;
+            }
+            if let Some(idx) = action_load_sample {
+                self.load_csc_entry_as_sample(idx);
+            }
+            if let Some(idx) = action_load_buffer {
+                self.load_csc_entry_as_buffer(idx);
+            }
+            if action_import_results {
+                self.import_csc_saved_results();
+            }
+            if action_save_project {
+                self.save_session_dialog();
+            }
+        }
     }
 }
 
@@ -2035,6 +2400,50 @@ fn run_verify_cli(dir: &Path) -> Result<(), String> {
             );
         }
     }
+    // Also verify any `.csc` NanoAnalyze project files found in `dir`
+    let mut csc_paths = Vec::new();
+    fn visit_csc(p: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    visit_csc(&path, out);
+                } else if path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("csc"))
+                    .unwrap_or(false)
+                {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    visit_csc(dir, &mut csc_paths);
+    csc_paths.sort();
+    for cp in &csc_paths {
+        let tc = Instant::now();
+        let proj = read_csc_project(cp)?;
+        let n_with_tm = proj.entries.iter().filter(|e| e.last_tm_c.is_some()).count();
+        let n_with_fit = proj.entries.iter().filter(|e| e.saved_fit_points > 0).count();
+        println!(
+            "Rust .csc test '{}': {} folders, {} scans ({} with saved Tm, {} with saved fit curve) in {:.0} ms",
+            proj.name,
+            proj.folders.len(),
+            proj.entries.len(),
+            n_with_tm,
+            n_with_fit,
+            tc.elapsed().as_secs_f64() * 1000.0
+        );
+        for e in proj.entries.iter().filter(|e| e.last_tm_c.is_some()) {
+            println!(
+                "  -> {} / {}: Tm={:?} C, dH={:?}, dS={:?}, pre={:?}, post={:?}, MW={:?}, conc={:?}",
+                e.folder_name, e.scan_name, e.last_tm_c, e.last_enthalpy, e.last_entropy,
+                e.last_pre_range, e.last_post_range, e.scan.mol_weight_kda, e.scan.conc_mg_ml
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -2053,7 +2462,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.0.5 — Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.1.0 — Calorimetry Analyzer"),
         ..Default::default()
     };
 
