@@ -8,8 +8,11 @@ use crate::processing::{cumulative_trapezoid, R_SI};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelKind {
     TwoState,
+    TwoStateScaled,
     TwoStateDeltaCp,
+    TwoStateScaledDeltaCp,
     MultiTwoState2,
+    MultiTwoStateScaled2,
     MultiTwoState3,
     Irreversible,
     LumryEyring,
@@ -20,8 +23,11 @@ impl ModelKind {
     pub fn label(self) -> &'static str {
         match self {
             ModelKind::TwoState => "Two-State Equilibrium (N ⇌ U)",
+            ModelKind::TwoStateScaled => "Two-State Scaled (Aw, N ⇌ U)",
             ModelKind::TwoStateDeltaCp => "Two-State with ΔCp (N ⇌ U, ΔCp)",
+            ModelKind::TwoStateScaledDeltaCp => "Two-State Scaled + ΔCp (Aw, ΔCp)",
             ModelKind::MultiTwoState2 => "Deconvolution: 2 × Two-State",
+            ModelKind::MultiTwoStateScaled2 => "Deconvolution: 2 × Two-State Scaled (Aw)",
             ModelKind::MultiTwoState3 => "Deconvolution: 3 × Two-State",
             ModelKind::Irreversible => "Irreversible Kinetic (N → D)",
             ModelKind::LumryEyring => "Lumry–Eyring (N ⇌ U → D)",
@@ -32,8 +38,20 @@ impl ModelKind {
     pub fn param_names(self) -> &'static [&'static str] {
         match self {
             ModelKind::TwoState => &["ΔH [kJ/mol]", "Tm [°C]"],
+            ModelKind::TwoStateScaled => &["Aw [scale]", "ΔH_vH [kJ/mol]", "Tm [°C]"],
             ModelKind::TwoStateDeltaCp => &["ΔH₀ [kJ/mol]", "Tm [°C]", "ΔCp [kJ/(mol·K)]"],
+            ModelKind::TwoStateScaledDeltaCp => {
+                &["Aw [scale]", "ΔH₀ [kJ/mol]", "Tm [°C]", "ΔCp [kJ/(mol·K)]"]
+            }
             ModelKind::MultiTwoState2 => &["ΔH₁ [kJ/mol]", "Tm₁ [°C]", "ΔH₂ [kJ/mol]", "Tm₂ [°C]"],
+            ModelKind::MultiTwoStateScaled2 => &[
+                "Aw₁ [scale]",
+                "ΔH₁ [kJ/mol]",
+                "Tm₁ [°C]",
+                "Aw₂ [scale]",
+                "ΔH₂ [kJ/mol]",
+                "Tm₂ [°C]",
+            ],
             ModelKind::MultiTwoState3 => &[
                 "ΔH₁ [kJ/mol]",
                 "Tm₁ [°C]",
@@ -48,10 +66,13 @@ impl ModelKind {
         }
     }
 
-    pub const ALL: [ModelKind; 7] = [
+    pub const ALL: [ModelKind; 10] = [
         ModelKind::TwoState,
+        ModelKind::TwoStateScaled,
         ModelKind::TwoStateDeltaCp,
+        ModelKind::TwoStateScaledDeltaCp,
         ModelKind::MultiTwoState2,
+        ModelKind::MultiTwoStateScaled2,
         ModelKind::MultiTwoState3,
         ModelKind::Irreversible,
         ModelKind::LumryEyring,
@@ -147,6 +168,18 @@ pub fn eval_multi_two_state(t_c: &[f64], params: &[f64]) -> Vec<f64> {
         let comp = eval_two_state(t_c, pair[0], pair[1]);
         for (o, c) in out.iter_mut().zip(comp.iter()) {
             *o += *c;
+        }
+    }
+    out
+}
+
+/// Sum of N independent scaled two-state transitions: [Aw_i, dH_i, Tm_i].
+pub fn eval_multi_two_state_scaled(t_c: &[f64], params: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; t_c.len()];
+    for triple in params.chunks_exact(3) {
+        let comp = eval_two_state(t_c, triple[1], triple[2]);
+        for (o, c) in out.iter_mut().zip(comp.iter()) {
+            *o += triple[0] * *c;
         }
     }
     out
@@ -292,8 +325,17 @@ pub fn eval_zimm_bragg_molar(
 pub fn eval_model(kind: ModelKind, t_c: &[f64], params: &[f64], ctx: &FitContext) -> Vec<f64> {
     match kind {
         ModelKind::TwoState => eval_two_state(t_c, params[0], params[1]),
+        ModelKind::TwoStateScaled => eval_two_state(t_c, params[1], params[2])
+            .into_iter()
+            .map(|v| params[0] * v)
+            .collect(),
         ModelKind::TwoStateDeltaCp => eval_two_state_dcp(t_c, params[0], params[1], params[2]),
+        ModelKind::TwoStateScaledDeltaCp => eval_two_state_dcp(t_c, params[1], params[2], params[3])
+            .into_iter()
+            .map(|v| params[0] * v)
+            .collect(),
         ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3 => eval_multi_two_state(t_c, params),
+        ModelKind::MultiTwoStateScaled2 => eval_multi_two_state_scaled(t_c, params),
         ModelKind::Irreversible => {
             eval_irreversible(t_c, params[0], params[1], params[2], ctx.rate_c_min)
         }
@@ -335,7 +377,10 @@ pub fn default_guess_and_bounds(
     let cp_max = cp_ex.get(tm_idx).copied().unwrap_or(50_000.0).max(1000.0);
     let area_kj = (crate::processing::trapz(t_c, cp_ex) / 1000.0).max(50.0);
     let dh_est = area_kj.clamp(80.0, 2000.0);
-    let _ = cp_max;
+    let tm_k = tm_guess + 273.15;
+    let dh_vh_est = (4.0 * R_SI * tm_k * tm_k * cp_max / (area_kj * 1000.0) / 1000.0)
+        .clamp(80.0, 2500.0);
+    let aw_est = (area_kj / dh_vh_est).clamp(0.1, 5.0);
 
     match kind {
         ModelKind::TwoState => (
@@ -343,10 +388,20 @@ pub fn default_guess_and_bounds(
             vec![10.0, t_min - 5.0],
             vec![5000.0, t_max + 5.0],
         ),
+        ModelKind::TwoStateScaled => (
+            vec![aw_est, dh_vh_est, tm_guess],
+            vec![0.01, 10.0, t_min - 5.0],
+            vec![20.0, 5000.0, t_max + 5.0],
+        ),
         ModelKind::TwoStateDeltaCp => (
             vec![dh_est, tm_guess, 5.0],
             vec![10.0, t_min - 5.0, -50.0],
             vec![5000.0, t_max + 5.0, 100.0],
+        ),
+        ModelKind::TwoStateScaledDeltaCp => (
+            vec![aw_est, dh_vh_est, tm_guess, 5.0],
+            vec![0.01, 10.0, t_min - 5.0, -50.0],
+            vec![20.0, 5000.0, t_max + 5.0, 100.0],
         ),
         ModelKind::MultiTwoState2 => {
             let span = (t_max - t_min).max(10.0);
@@ -356,6 +411,16 @@ pub fn default_guess_and_bounds(
                 vec![dh_est * 0.35, t1, dh_est * 0.65, t2],
                 vec![5.0, t_min - 2.0, 5.0, t_min - 2.0],
                 vec![5000.0, t_max + 5.0, 5000.0, t_max + 5.0],
+            )
+        }
+        ModelKind::MultiTwoStateScaled2 => {
+            let span = (t_max - t_min).max(10.0);
+            let t1 = (tm_guess - span * 0.15).clamp(t_min + 1.0, t_max - 2.0);
+            let t2 = (tm_guess + span * 0.05).clamp(t1 + 1.0, t_max - 1.0);
+            (
+                vec![aw_est * 0.35, dh_vh_est * 0.8, t1, aw_est * 0.65, dh_vh_est, t2],
+                vec![0.001, 10.0, t_min - 2.0, 0.001, 10.0, t_min - 2.0],
+                vec![20.0, 5000.0, t_max + 5.0, 20.0, 5000.0, t_max + 5.0],
             )
         }
         ModelKind::MultiTwoState3 => {
@@ -602,6 +667,17 @@ pub fn fit_model(
             params[2 * idx] = dh;
             params[2 * idx + 1] = tm;
         }
+    } else if kind == ModelKind::MultiTwoStateScaled2 {
+        let mut triples: Vec<(f64, f64, f64)> = params
+            .chunks_exact(3)
+            .map(|c| (c[0], c[1], c[2]))
+            .collect();
+        triples.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        for (idx, (aw, dh, tm)) in triples.into_iter().enumerate() {
+            params[3 * idx] = aw;
+            params[3 * idx + 1] = dh;
+            params[3 * idx + 2] = tm;
+        }
     }
 
     let std_errors: Vec<Option<f64>> = (0..m)
@@ -662,6 +738,17 @@ pub fn fit_model(
             components_full.push((
                 format!("Peak {} (Tm={:.2} °C)", idx + 1, pair[1]),
                 eval_two_state(t_full, pair[0], pair[1]),
+            ));
+        }
+    } else if kind == ModelKind::MultiTwoStateScaled2 {
+        for (idx, triple) in params.chunks_exact(3).enumerate() {
+            let scaled: Vec<f64> = eval_two_state(t_full, triple[1], triple[2])
+                .into_iter()
+                .map(|v| triple[0] * v)
+                .collect();
+            components_full.push((
+                format!("Peak {} (Aw={:.2}, Tm={:.2} °C)", idx + 1, triple[0], triple[2]),
+                scaled,
             ));
         }
     }
@@ -791,5 +878,65 @@ mod tests {
         let t: Vec<f64> = (0..50).map(|i| 0.0 + i as f64 * 3.0).collect();
         let y = eval_two_state(&t, 50_000.0, 70.0);
         assert!(y.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    #[test]
+    fn two_state_scaled_recovers_aw_and_vh_enthalpy() {
+        let t: Vec<f64> = (0..400).map(|i| 30.0 + (i as f64) * 0.15).collect();
+        let y: Vec<f64> = eval_two_state(&t, 520.0, 72.4)
+            .into_iter()
+            .map(|v| 0.82 * v)
+            .collect();
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let (p0, lo, hi) = default_guess_and_bounds(ModelKind::TwoStateScaled, &t, &y, &ctx);
+        let res = fit_model(
+            ModelKind::TwoStateScaled,
+            &t,
+            &y,
+            None,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!((res.params[0] - 0.82).abs() < 1e-3, "Aw={}", res.params[0]);
+        assert!((res.params[1] - 520.0).abs() < 0.2, "dH_vH={}", res.params[1]);
+        assert!((res.params[2] - 72.4).abs() < 1e-2, "Tm={}", res.params[2]);
+        assert!(res.r_squared > 0.999999);
+    }
+
+    #[test]
+    fn multi_two_state_scaled_deconvolves_components() {
+        let t: Vec<f64> = (0..500).map(|i| 30.0 + (i as f64) * 0.14).collect();
+        let y = eval_multi_two_state_scaled(&t, &[0.45, 360.0, 56.0, 0.78, 510.0, 72.0]);
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let p0 = [0.4, 340.0, 55.0, 0.8, 490.0, 73.0];
+        let lo = [0.01, 10.0, 30.0, 0.01, 10.0, 30.0];
+        let hi = [10.0, 2000.0, 100.0, 10.0, 2000.0, 100.0];
+        let res = fit_model(
+            ModelKind::MultiTwoStateScaled2,
+            &t,
+            &y,
+            None,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!(res.r_squared > 0.9999, "R2={}", res.r_squared);
+        assert!((res.params[0] - 0.45).abs() < 0.05, "Aw1={}", res.params[0]);
+        assert!((res.params[3] - 0.78).abs() < 0.05, "Aw2={}", res.params[3]);
     }
 }

@@ -25,11 +25,13 @@ Lightweight, native **Differential Scanning Calorimetry (DSC)** analysis tool fo
 
 ### Denaturation Models (with Standard Errors, $R^2$, RMSE, $\chi^2_{\text{red}}$)
 1. **Two-State Equilibrium** ($N \rightleftharpoons U$)
-2. **Two-State with $\Delta C_p$** ($N \rightleftharpoons U$, temperature-dependent $\Delta H(T)$ and $\Delta G(T)$)
-3. **Deconvolution: $2 \times$ Two-State** and **$3 \times$ Two-State** (plots individual components — ideal for multi-domain proteins and lysozyme rescans)
-4. **Irreversible Kinetic** ($N \to D$, first-order Arrhenius rate)
-5. **Lumry–Eyring** ($N \rightleftharpoons U \to D$)
-6. **Zimm–Bragg (in water)** (per residue $\times N$, $q = 16$)
+2. **Two-State Scaled ($A_w$)** — adds concentration/active-fraction scaling factor $A_w$ matching TA NanoAnalyze
+3. **Two-State with $\Delta C_p$** ($N \rightleftharpoons U$, temperature-dependent $\Delta H(T)$ and $\Delta G(T)$)
+4. **Two-State Scaled + $\Delta C_p$** ($A_w$, $\Delta H_0$, $T_m$, $\Delta C_p$)
+5. **Deconvolution: $2 \times$ Two-State**, **$2 \times$ Two-State Scaled ($A_w$)**, and **$3 \times$ Two-State** (plots individual components — ideal for multi-domain proteins and lysozyme rescans)
+6. **Irreversible Kinetic** ($N \to D$, first-order Arrhenius rate)
+7. **Lumry–Eyring** ($N \rightleftharpoons U \to D$)
+8. **Zimm–Bragg (in water)** (per residue $\times N$, $q = 16$)
 
 ### Comparison & Export
 - **Results Table** tab for accumulating and comparing multiple scans (e.g., scan 1 vs. rescan, cosolute concentration series)

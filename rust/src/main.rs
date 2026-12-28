@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
-use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, Polygon, VLine};
+use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, VLine};
 use rfd::FileDialog;
 
 use io_export::{
@@ -44,28 +44,36 @@ fn parse_f64_pl(s: &str) -> Option<f64> {
     s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-fn draw_temp_band(
-    plot_ui: &mut egui_plot::PlotUi,
-    x1: f64,
-    x2: f64,
-    y_lo: f64,
-    y_hi: f64,
+/// Compute pixel bounds for a full-height vertical temperature band inside the visible plot frame.
+/// Painting after `Plot::show` keeps auto-bounds untouched and spans edge-to-edge vertically.
+fn compute_band_rect(plot_ui: &egui_plot::PlotUi, x1: f64, x2: f64) -> Option<(egui::Rect, egui::Rect)> {
+    let frame = *plot_ui.transform().frame();
+    let px1 = plot_ui.screen_from_plot(egui_plot::PlotPoint::new(x1.min(x2), 0.0)).x;
+    let px2 = plot_ui.screen_from_plot(egui_plot::PlotPoint::new(x1.max(x2), 0.0)).x;
+    let left = px1.min(px2).clamp(frame.left(), frame.right());
+    let right = px1.max(px2).clamp(frame.left(), frame.right());
+    if right <= left && (px2 - px1).abs() < 1.0 {
+        return None;
+    }
+    let band = egui::Rect::from_min_max(
+        egui::pos2(left, frame.top()),
+        egui::pos2(right, frame.bottom()),
+    );
+    Some((frame, band))
+}
+
+fn paint_band(
+    ui: &egui::Ui,
+    clip_frame: egui::Rect,
+    band: egui::Rect,
     fill: egui::Color32,
     edge: egui::Color32,
-    name: &str,
 ) {
-    let a = x1.min(x2);
-    let b = x1.max(x2);
-    if (b - a).abs() > 1e-6 && y_hi > y_lo {
-        let poly = Polygon::new(vec![[a, y_lo], [b, y_lo], [b, y_hi], [a, y_hi]])
-            .fill_color(fill)
-            .stroke(egui::Stroke::new(1.0_f32, edge))
-            .name(name);
-        plot_ui.polygon(poly);
-    } else {
-        plot_ui.vline(VLine::new(a).color(edge));
-        plot_ui.vline(VLine::new(b).color(edge));
-    }
+    let painter = ui.painter_at(clip_frame);
+    painter.rect_filled(band, 0.0, fill);
+    let stroke = egui::Stroke::new(1.0_f32, edge);
+    painter.line_segment([band.left_top(), band.left_bottom()], stroke);
+    painter.line_segment([band.right_top(), band.right_bottom()], stroke);
 }
 
 fn make_dsc_plot<'a>(id: &'a str, reset: bool, allow_box_zoom: bool) -> Plot<'a> {
@@ -762,7 +770,7 @@ impl DscApp {
             return;
         };
         let state = SessionState {
-            version: "2.0.2".into(),
+            version: "2.0.3".into(),
             sample_path: self.sample_path.clone(),
             sample_scan_idx: self.sample_idx,
             buffer_path: self.buffer_path.clone(),
@@ -946,7 +954,7 @@ impl eframe::App for DscApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.0.2 (Rust Edition)").strong());
+                    ui.label(egui::RichText::new("DSC Toolbox v2.0.3 (Rust Edition)").strong());
                     ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc) & ASCII");
                     ui.label("Models: Two-State, Two-State+ΔCp, 2×/3× Deconvolution, Irreversible, Lumry–Eyring, Zimm–Bragg");
                     ui.add_space(4.0);
@@ -1501,6 +1509,8 @@ impl eframe::App for DscApp {
                 }
                 ViewTab::Baseline => {
                     let picking = matches!(self.pick_mode, PickMode::Pre | PickMode::Post | PickMode::AnalysisRange);
+                    let mut band_pre: Option<(egui::Rect, egui::Rect)> = None;
+                    let mut band_post: Option<(egui::Rect, egui::Rect)> = None;
                     let p = make_dsc_plot("baseline_plot", self.reset_plots, !picking)
                         .legend(Legend::default())
                         .x_axis_label("Temperature (°C)")
@@ -1508,33 +1518,12 @@ impl eframe::App for DscApp {
                     p.show(ui, |plot_ui| {
                         handle_right_drag_pan(plot_ui);
                         if let Some(ref pd) = self.processed {
-                            let y_lo = pd.cp_molar.iter().copied().fold(f64::INFINITY, f64::min);
-                            let y_hi = pd.cp_molar.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
                             if self.baseline_method != BaselineMethod::MinimumShift {
                                 if let (Some(a), Some(b)) = (parse_f64_pl(&self.pre_t1_str), parse_f64_pl(&self.pre_t2_str)) {
-                                    draw_temp_band(
-                                        plot_ui,
-                                        a,
-                                        b,
-                                        y_lo,
-                                        y_hi,
-                                        egui::Color32::from_rgba_unmultiplied(80, 200, 120, 35),
-                                        egui::Color32::from_rgba_unmultiplied(80, 200, 120, 200),
-                                        "PRE range",
-                                    );
+                                    band_pre = compute_band_rect(plot_ui, a, b);
                                 }
                                 if let (Some(a), Some(b)) = (parse_f64_pl(&self.post_t1_str), parse_f64_pl(&self.post_t2_str)) {
-                                    draw_temp_band(
-                                        plot_ui,
-                                        a,
-                                        b,
-                                        y_lo,
-                                        y_hi,
-                                        egui::Color32::from_rgba_unmultiplied(230, 120, 120, 35),
-                                        egui::Color32::from_rgba_unmultiplied(230, 120, 120, 200),
-                                        "POST range",
-                                    );
+                                    band_post = compute_band_rect(plot_ui, a, b);
                                 }
                             }
 
@@ -1584,6 +1573,24 @@ impl eframe::App for DscApp {
                             }
                         }
                     });
+                    if let Some((frame, band)) = band_pre {
+                        paint_band(
+                            ui,
+                            frame,
+                            band,
+                            egui::Color32::from_rgba_unmultiplied(80, 200, 120, 18),
+                            egui::Color32::from_rgba_unmultiplied(80, 200, 120, 110),
+                        );
+                    }
+                    if let Some((frame, band)) = band_post {
+                        paint_band(
+                            ui,
+                            frame,
+                            band,
+                            egui::Color32::from_rgba_unmultiplied(230, 120, 120, 18),
+                            egui::Color32::from_rgba_unmultiplied(230, 120, 120, 110),
+                        );
+                    }
                 }
                 ViewTab::Fit => {
                     let avail = ui.available_size();
@@ -1592,6 +1599,7 @@ impl eframe::App for DscApp {
                     let picking = self.pick_mode == PickMode::Exclude;
 
                     ui.allocate_ui(egui::vec2(avail.x, main_h), |ui| {
+                        let mut band_excl: Option<(egui::Rect, egui::Rect)> = None;
                         let p = make_dsc_plot("fit_plot", self.reset_plots, !picking)
                             .legend(Legend::default())
                             .x_axis_label("Temperature (°C)")
@@ -1603,19 +1611,8 @@ impl eframe::App for DscApp {
                                     downsample_lttb(&pd.temp_cp, &pd.cp_excess, MAX_PLOT_POINTS).into();
                                 plot_ui.line(Line::new(obs_pts).name("Cp_ex (obs)").width(1.5_f32));
                                 if self.excl_enabled {
-                                    let y_lo = pd.cp_excess.iter().copied().fold(f64::INFINITY, f64::min);
-                                    let y_hi = pd.cp_excess.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                                     if let (Some(a), Some(b)) = (parse_f64_pl(&self.excl_t1_str), parse_f64_pl(&self.excl_t2_str)) {
-                                        draw_temp_band(
-                                            plot_ui,
-                                            a,
-                                            b,
-                                            y_lo,
-                                            y_hi,
-                                            egui::Color32::from_rgba_unmultiplied(230, 80, 80, 40),
-                                            egui::Color32::from_rgba_unmultiplied(230, 80, 80, 210),
-                                            "Excluded from fit",
-                                        );
+                                        band_excl = compute_band_rect(plot_ui, a, b);
                                     }
                                 }
                                 if picking {
@@ -1654,6 +1651,15 @@ impl eframe::App for DscApp {
                                 }
                             }
                         });
+                        if let Some((frame, band)) = band_excl {
+                            paint_band(
+                                ui,
+                                frame,
+                                band,
+                                egui::Color32::from_rgba_unmultiplied(230, 80, 80, 18),
+                                egui::Color32::from_rgba_unmultiplied(230, 80, 80, 110),
+                            );
+                        }
                     });
 
                     ui.add_space(4.0);
@@ -1913,7 +1919,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.0.2 — Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.0.3 — Calorimetry Analyzer"),
         ..Default::default()
     };
 
