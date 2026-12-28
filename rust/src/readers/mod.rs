@@ -64,7 +64,7 @@ impl TempUnit {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RawScan {
     pub label: String,
     #[allow(dead_code)]

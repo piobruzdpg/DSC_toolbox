@@ -14,8 +14,14 @@ pub enum ModelKind {
     MultiTwoState2,
     MultiTwoStateScaled2,
     MultiTwoState3,
+    MultiTwoStateScaled3,
+    ThreeStateSequential,
+    ThreeStateSequentialScaled,
+    DimerDissociation,
+    DimerDissociationScaled,
     Irreversible,
     IrreversibleScaled,
+    IrreversibleTwoStep,
     LumryEyring,
     LumryEyringScaled,
     ZimmBragg,
@@ -32,8 +38,14 @@ impl ModelKind {
             ModelKind::MultiTwoState2 => "Deconvolution: 2 × Two-State",
             ModelKind::MultiTwoStateScaled2 => "Deconvolution: 2 × Two-State Scaled (Aw)",
             ModelKind::MultiTwoState3 => "Deconvolution: 3 × Two-State",
+            ModelKind::MultiTwoStateScaled3 => "Deconvolution: 3 × Two-State Scaled (Aw)",
+            ModelKind::ThreeStateSequential => "Three-State Sequential (N <=> I <=> U)",
+            ModelKind::ThreeStateSequentialScaled => "Three-State Sequential Scaled (Aw, N <=> I <=> U)",
+            ModelKind::DimerDissociation => "Dimer Dissociation (N₂ <=> 2U)",
+            ModelKind::DimerDissociationScaled => "Dimer Dissociation Scaled (Aw, N₂ <=> 2U)",
             ModelKind::Irreversible => "Irreversible Kinetic (N -> D)",
             ModelKind::IrreversibleScaled => "Irreversible Scaled (Aw, N -> D)",
+            ModelKind::IrreversibleTwoStep => "Two-Step Irreversible (N -> I -> D)",
             ModelKind::LumryEyring => "Lumry–Eyring (N <=> U -> D)",
             ModelKind::LumryEyringScaled => "Lumry–Eyring Scaled (Aw, N <=> U -> D)",
             ModelKind::ZimmBragg => "Zimm–Bragg (in water)",
@@ -66,10 +78,41 @@ impl ModelKind {
                 "ΔH₃ [kJ/mol]",
                 "Tm₃ [°C]",
             ],
+            ModelKind::MultiTwoStateScaled3 => &[
+                "Aw₁ [scale]",
+                "ΔH₁ [kJ/mol]",
+                "Tm₁ [°C]",
+                "Aw₂ [scale]",
+                "ΔH₂ [kJ/mol]",
+                "Tm₂ [°C]",
+                "Aw₃ [scale]",
+                "ΔH₃ [kJ/mol]",
+                "Tm₃ [°C]",
+            ],
+            ModelKind::ThreeStateSequential => {
+                &["ΔH₁ [kJ/mol]", "Tm₁ [°C]", "ΔH₂ [kJ/mol]", "Tm₂ [°C]"]
+            }
+            ModelKind::ThreeStateSequentialScaled => &[
+                "Aw [scale]",
+                "ΔH₁ [kJ/mol]",
+                "Tm₁ [°C]",
+                "ΔH₂ [kJ/mol]",
+                "Tm₂ [°C]",
+            ],
+            ModelKind::DimerDissociation => &["ΔH_d [kJ/mol]", "Tm [°C]"],
+            ModelKind::DimerDissociationScaled => &["Aw [scale]", "ΔH_d [kJ/mol]", "Tm [°C]"],
             ModelKind::Irreversible => &["ΔH [kJ/mol]", "Ea [kJ/mol]", "T* [°C]"],
             ModelKind::IrreversibleScaled => {
                 &["Aw [scale]", "ΔH [kJ/mol]", "Ea [kJ/mol]", "T* [°C]"]
             }
+            ModelKind::IrreversibleTwoStep => &[
+                "ΔH₁ [kJ/mol]",
+                "Ea₁ [kJ/mol]",
+                "T*₁ [°C]",
+                "ΔH₂ [kJ/mol]",
+                "Ea₂ [kJ/mol]",
+                "T*₂ [°C]",
+            ],
             ModelKind::LumryEyring => &["ΔH [kJ/mol]", "Tm [°C]", "Ea [kJ/mol]", "T* [°C]"],
             ModelKind::LumryEyringScaled => &[
                 "Aw [scale]",
@@ -85,7 +128,7 @@ impl ModelKind {
         }
     }
 
-    pub const ALL: [ModelKind; 13] = [
+    pub const ALL: [ModelKind; 19] = [
         ModelKind::TwoState,
         ModelKind::TwoStateScaled,
         ModelKind::TwoStateDeltaCp,
@@ -93,8 +136,14 @@ impl ModelKind {
         ModelKind::MultiTwoState2,
         ModelKind::MultiTwoStateScaled2,
         ModelKind::MultiTwoState3,
+        ModelKind::MultiTwoStateScaled3,
+        ModelKind::ThreeStateSequential,
+        ModelKind::ThreeStateSequentialScaled,
+        ModelKind::DimerDissociation,
+        ModelKind::DimerDissociationScaled,
         ModelKind::Irreversible,
         ModelKind::IrreversibleScaled,
+        ModelKind::IrreversibleTwoStep,
         ModelKind::LumryEyring,
         ModelKind::LumryEyringScaled,
         ModelKind::ZimmBragg,
@@ -205,6 +254,144 @@ pub fn eval_multi_two_state_scaled(t_c: &[f64], params: &[f64]) -> Vec<f64> {
         }
     }
     out
+}
+
+/// Three-state sequential unfolding N <=> I <=> U (Freire–Biltonen partition function).
+/// Params: [dH1_kJ, Tm1_C, dH2_kJ, Tm2_C].
+/// Returns `(total_cp, step1_cp, step2_cp)` where `step1_cp + step2_cp == total_cp`.
+pub fn eval_three_state_sequential_parts(
+    t_c: &[f64],
+    dh1_kj: f64,
+    tm1_c: f64,
+    dh2_kj: f64,
+    tm2_c: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let dh1 = dh1_kj * 1000.0;
+    let dh2 = dh2_kj * 1000.0;
+    let tm1_k = (tm1_c + 273.15).max(1.0);
+    let tm2_k = (tm2_c + 273.15).max(1.0);
+    let n = t_c.len();
+    let mut total = Vec::with_capacity(n);
+    let mut c1 = Vec::with_capacity(n);
+    let mut c2 = Vec::with_capacity(n);
+    for &tc in t_c {
+        let tk = (tc + 273.15).max(1.0);
+        let u1 = (dh1 / R_SI) * (1.0 / tm1_k - 1.0 / tk);
+        let u2 = (dh2 / R_SI) * (1.0 / tm2_k - 1.0 / tk);
+        let u12 = u1 + u2;
+        let m = 0.0_f64.max(u1).max(u12);
+        let wn = safe_exp(-m);
+        let wi = safe_exp(u1 - m);
+        let wu = safe_exp(u12 - m);
+        let z = (wn + wi + wu).max(1e-300);
+        let pi = wi / z;
+        let pu = wu / z;
+        let dh12 = dh1 + dh2;
+        let h_avg = pi * dh1 + pu * dh12;
+        let inv_rt2 = 1.0 / (R_SI * tk * tk);
+        let cp1 = dh1 * inv_rt2 * (pi * (dh1 - h_avg) + pu * (dh12 - h_avg));
+        let cp2 = dh2 * inv_rt2 * (pu * (dh12 - h_avg));
+        c1.push(cp1);
+        c2.push(cp2);
+        total.push(cp1 + cp2);
+    }
+    (total, c1, c2)
+}
+
+/// Homodimer dissociation equilibrium N₂ <=> 2U (per mole of dimer).
+/// Params: [dH_d_kJ, Tm_C] where `Tm` is the midpoint temperature at monomer fraction α = 0.5.
+pub fn eval_dimer_dissociation(t_c: &[f64], dh_kj: f64, tm_c: f64) -> Vec<f64> {
+    let dh = dh_kj * 1000.0;
+    let tm_k = (tm_c + 273.15).max(1.0);
+    t_c.iter()
+        .map(|&tc| {
+            let tk = (tc + 273.15).max(1.0);
+            let u = (dh / R_SI) * (1.0 / tm_k - 1.0 / tk);
+            if u < -450.0 {
+                return 0.0;
+            }
+            let (alpha, one_minus_alpha) = if u <= 0.0 {
+                let k = u.exp();
+                let sk = (0.5 * u).exp();
+                let a = 2.0 * sk / (sk + (k + 8.0).sqrt());
+                (a, 1.0 - a)
+            } else {
+                let inv_k = (-u).exp();
+                let s = (1.0 + 8.0 * inv_k).sqrt();
+                let a = 2.0 / (1.0 + s);
+                let oma = 8.0 * inv_k / ((1.0 + s) * (1.0 + s));
+                (a, oma)
+            };
+            (dh * dh) / (R_SI * tk * tk) * (alpha * one_minus_alpha) / (2.0 - alpha)
+        })
+        .collect()
+}
+
+/// Two-step consecutive irreversible model N -> I -> D (Lyubarev & Kurganov 1998).
+/// Solved via exact-on-interval exponential propagation (unconditionally stable & enthalpy-conserving).
+/// Returns `(total_cp, step1_cp, step2_cp)`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_irreversible_two_step_parts(
+    t_c: &[f64],
+    dh1_kj: f64,
+    ea1_kj: f64,
+    tstar1_c: f64,
+    dh2_kj: f64,
+    ea2_kj: f64,
+    tstar2_c: f64,
+    rate_c_min: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = t_c.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let dh1 = dh1_kj * 1000.0;
+    let ea1 = ea1_kj * 1000.0;
+    let ta1_k = (tstar1_c + 273.15).max(1.0);
+    let dh2 = dh2_kj * 1000.0;
+    let ea2 = ea2_kj * 1000.0;
+    let ta2_k = (tstar2_c + 273.15).max(1.0);
+    let v_k_s = (rate_c_min / 60.0).max(1e-6);
+
+    let t_k: Vec<f64> = t_c.iter().map(|&tc| (tc + 273.15).max(1.0)).collect();
+    let k1: Vec<f64> = t_k
+        .iter()
+        .map(|&tk| safe_exp((-ea1 / R_SI) * (1.0 / tk - 1.0 / ta1_k)))
+        .collect();
+    let k2: Vec<f64> = t_k
+        .iter()
+        .map(|&tk| safe_exp((-ea2 / R_SI) * (1.0 / tk - 1.0 / ta2_k)))
+        .collect();
+
+    let mut total = Vec::with_capacity(n);
+    let mut c1 = Vec::with_capacity(n);
+    let mut c2 = Vec::with_capacity(n);
+    let mut fn_cur = 1.0_f64;
+    let mut fi_cur = 0.0_f64;
+    for i in 0..n {
+        if i > 0 {
+            let dt = (t_k[i] - t_k[i - 1]).max(0.0);
+            if dt > 0.0 {
+                let a1 = 0.5 * (k1[i - 1] + k1[i]) / v_k_s;
+                let a2 = 0.5 * (k2[i - 1] + k2[i]) / v_k_s;
+                let e1 = safe_exp(-a1 * dt);
+                let e2 = safe_exp(-a2 * dt);
+                let fi_next = if (a2 - a1).abs() * dt > 1e-6 {
+                    fi_cur * e2 + fn_cur * (a1 / (a2 - a1)) * (e1 - e2)
+                } else {
+                    (fi_cur + fn_cur * a1 * dt) * e2
+                };
+                fn_cur = (fn_cur * e1).clamp(0.0, 1.0);
+                fi_cur = fi_next.clamp(0.0, 1.0);
+            }
+        }
+        let cp1 = dh1 * (k1[i] / v_k_s) * fn_cur;
+        let cp2 = dh2 * (k2[i] / v_k_s) * fi_cur;
+        c1.push(cp1);
+        c2.push(cp2);
+        total.push(cp1 + cp2);
+    }
+    (total, c1, c2)
 }
 
 /// Model 5: Irreversible first-order kinetic model N → D.
@@ -357,7 +544,24 @@ pub fn eval_model(kind: ModelKind, t_c: &[f64], params: &[f64], ctx: &FitContext
             .map(|v| params[0] * v)
             .collect(),
         ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3 => eval_multi_two_state(t_c, params),
-        ModelKind::MultiTwoStateScaled2 => eval_multi_two_state_scaled(t_c, params),
+        ModelKind::MultiTwoStateScaled2 | ModelKind::MultiTwoStateScaled3 => {
+            eval_multi_two_state_scaled(t_c, params)
+        }
+        ModelKind::ThreeStateSequential => {
+            eval_three_state_sequential_parts(t_c, params[0], params[1], params[2], params[3]).0
+        }
+        ModelKind::ThreeStateSequentialScaled => {
+            eval_three_state_sequential_parts(t_c, params[1], params[2], params[3], params[4])
+                .0
+                .into_iter()
+                .map(|v| params[0] * v)
+                .collect()
+        }
+        ModelKind::DimerDissociation => eval_dimer_dissociation(t_c, params[0], params[1]),
+        ModelKind::DimerDissociationScaled => eval_dimer_dissociation(t_c, params[1], params[2])
+            .into_iter()
+            .map(|v| params[0] * v)
+            .collect(),
         ModelKind::Irreversible => {
             eval_irreversible(t_c, params[0], params[1], params[2], ctx.rate_c_min)
         }
@@ -367,6 +571,17 @@ pub fn eval_model(kind: ModelKind, t_c: &[f64], params: &[f64], ctx: &FitContext
                 .map(|v| params[0] * v)
                 .collect()
         }
+        ModelKind::IrreversibleTwoStep => eval_irreversible_two_step_parts(
+            t_c,
+            params[0],
+            params[1],
+            params[2],
+            params[3],
+            params[4],
+            params[5],
+            ctx.rate_c_min,
+        )
+        .0,
         ModelKind::LumryEyring => eval_lumry_eyring(
             t_c,
             params[0],
@@ -410,34 +625,91 @@ pub fn eval_model(kind: ModelKind, t_c: &[f64], params: &[f64], ctx: &FitContext
     }
 }
 
-/// Evaluate individual component curves for multi-peak models (used for both fit and live p0 preview).
-pub fn eval_components(kind: ModelKind, t_c: &[f64], params: &[f64]) -> Vec<(String, Vec<f64>)> {
+/// Evaluate individual component curves for multi-peak/multi-step models (used for both fit and live p0 preview).
+pub fn eval_components(
+    kind: ModelKind,
+    t_c: &[f64],
+    params: &[f64],
+    ctx: &FitContext,
+) -> Vec<(String, Vec<f64>)> {
     let mut out = Vec::new();
-    if matches!(kind, ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3) {
-        for (idx, pair) in params.chunks_exact(2).enumerate() {
+    match kind {
+        ModelKind::MultiTwoState2 | ModelKind::MultiTwoState3 => {
+            for (idx, pair) in params.chunks_exact(2).enumerate() {
+                out.push((
+                    format!("Peak {} (Tm={:.2} °C)", idx + 1, pair[1]),
+                    eval_two_state(t_c, pair[0], pair[1]),
+                ));
+            }
+        }
+        ModelKind::MultiTwoStateScaled2 | ModelKind::MultiTwoStateScaled3 => {
+            for (idx, triple) in params.chunks_exact(3).enumerate() {
+                let scaled: Vec<f64> = eval_two_state(t_c, triple[1], triple[2])
+                    .into_iter()
+                    .map(|v| triple[0] * v)
+                    .collect();
+                out.push((
+                    format!(
+                        "Peak {} (Aw={:.2}, Tm={:.2} °C)",
+                        idx + 1,
+                        triple[0],
+                        triple[2]
+                    ),
+                    scaled,
+                ));
+            }
+        }
+        ModelKind::ThreeStateSequential => {
+            let (_, c1, c2) =
+                eval_three_state_sequential_parts(t_c, params[0], params[1], params[2], params[3]);
+            out.push((format!("Step 1: N <=> I (Tm₁={:.2} °C)", params[1]), c1));
+            out.push((format!("Step 2: I <=> U (Tm₂={:.2} °C)", params[3]), c2));
+        }
+        ModelKind::ThreeStateSequentialScaled => {
+            let aw = params[0];
+            let (_, c1, c2) =
+                eval_three_state_sequential_parts(t_c, params[1], params[2], params[3], params[4]);
             out.push((
-                format!("Peak {} (Tm={:.2} °C)", idx + 1, pair[1]),
-                eval_two_state(t_c, pair[0], pair[1]),
+                format!("Step 1: N <=> I (Aw={:.2}, Tm₁={:.2} °C)", aw, params[2]),
+                c1.into_iter().map(|v| aw * v).collect(),
+            ));
+            out.push((
+                format!("Step 2: I <=> U (Aw={:.2}, Tm₂={:.2} °C)", aw, params[4]),
+                c2.into_iter().map(|v| aw * v).collect(),
             ));
         }
-    } else if kind == ModelKind::MultiTwoStateScaled2 {
-        for (idx, triple) in params.chunks_exact(3).enumerate() {
-            let scaled: Vec<f64> = eval_two_state(t_c, triple[1], triple[2])
-                .into_iter()
-                .map(|v| triple[0] * v)
-                .collect();
-            out.push((
-                format!(
-                    "Peak {} (Aw={:.2}, Tm={:.2} °C)",
-                    idx + 1,
-                    triple[0],
-                    triple[2]
-                ),
-                scaled,
-            ));
+        ModelKind::IrreversibleTwoStep => {
+            let (_, c1, c2) = eval_irreversible_two_step_parts(
+                t_c,
+                params[0],
+                params[1],
+                params[2],
+                params[3],
+                params[4],
+                params[5],
+                ctx.rate_c_min,
+            );
+            out.push((format!("Step 1: N -> I (T*₁={:.2} °C)", params[2]), c1));
+            out.push((format!("Step 2: I -> D (T*₂={:.2} °C)", params[5]), c2));
         }
+        _ => {}
     }
     out
+}
+
+/// Compute Arrhenius reference temperature T* [°C] (where k(T*) = 1 s⁻¹) corresponding to a kinetic peak at `t_peak_c`.
+#[inline]
+fn tstar_from_tpeak(t_peak_c: f64, ea_kj: f64, rate_c_min: f64) -> f64 {
+    let tp_k = (t_peak_c + 273.15).max(1.0);
+    let ea = (ea_kj * 1000.0).max(1000.0);
+    let v_k_s = (rate_c_min / 60.0).max(1e-6);
+    let ratio = (v_k_s * ea / (R_SI * tp_k * tp_k)).max(1e-30);
+    let inv_tstar = (1.0 / tp_k) + (R_SI / ea) * ratio.ln();
+    if inv_tstar > 1e-4 {
+        (1.0 / inv_tstar) - 273.15
+    } else {
+        t_peak_c + 10.0
+    }
 }
 
 /// Detect prominent local peaks (temperature, height) in Cp_excess for smarter multi-peak guesses.
@@ -593,16 +865,96 @@ pub fn default_guess_and_bounds(
                 vec![5000.0, t_max + 5.0, 5000.0, t_max + 5.0, 5000.0, t_max + 5.0],
             )
         }
-        ModelKind::Irreversible => (
-            vec![dh_est, 400.0, tm_guess],
-            vec![10.0, 20.0, t_min - 5.0],
-            vec![5000.0, 3000.0, t_max + 15.0],
+        ModelKind::MultiTwoStateScaled3 => {
+            let tms = detect_peak_temperatures(t_c, cp_ex, 3);
+            (
+                vec![
+                    aw_est * 0.25,
+                    350.0,
+                    tms[0],
+                    aw_est * 0.50,
+                    480.0,
+                    tms[1],
+                    aw_est * 0.25,
+                    350.0,
+                    tms[2],
+                ],
+                vec![
+                    0.01,
+                    50.0,
+                    t_min - 2.0,
+                    0.01,
+                    50.0,
+                    t_min - 2.0,
+                    0.01,
+                    50.0,
+                    t_min - 2.0,
+                ],
+                vec![
+                    20.0,
+                    5000.0,
+                    t_max + 5.0,
+                    20.0,
+                    5000.0,
+                    t_max + 5.0,
+                    20.0,
+                    5000.0,
+                    t_max + 5.0,
+                ],
+            )
+        }
+        ModelKind::ThreeStateSequential => {
+            let tms = detect_peak_temperatures(t_c, cp_ex, 2);
+            (
+                vec![dh_est * 0.45, tms[0], dh_est * 0.55, tms[1]],
+                vec![10.0, t_min - 5.0, 10.0, t_min - 5.0],
+                vec![5000.0, t_max + 5.0, 5000.0, t_max + 5.0],
+            )
+        }
+        ModelKind::ThreeStateSequentialScaled => {
+            let tms = detect_peak_temperatures(t_c, cp_ex, 2);
+            (
+                vec![aw_est, dh_vh_est * 0.45, tms[0], dh_vh_est * 0.55, tms[1]],
+                vec![0.01, 10.0, t_min - 5.0, 10.0, t_min - 5.0],
+                vec![20.0, 5000.0, t_max + 5.0, 5000.0, t_max + 5.0],
+            )
+        }
+        ModelKind::DimerDissociation => (
+            vec![dh_est, tm_guess],
+            vec![10.0, t_min - 5.0],
+            vec![5000.0, t_max + 5.0],
         ),
-        ModelKind::IrreversibleScaled => (
-            vec![1.0, dh_est, 400.0, tm_guess],
-            vec![0.01, 10.0, 20.0, t_min - 5.0],
-            vec![20.0, 5000.0, 3000.0, t_max + 15.0],
+        ModelKind::DimerDissociationScaled => (
+            vec![aw_est, dh_vh_est, tm_guess],
+            vec![0.01, 10.0, t_min - 5.0],
+            vec![20.0, 5000.0, t_max + 5.0],
         ),
+        ModelKind::Irreversible => {
+            let ts = tstar_from_tpeak(tm_guess, 400.0, ctx.rate_c_min);
+            (
+                vec![dh_est, 400.0, ts],
+                vec![10.0, 20.0, t_min - 5.0],
+                vec![5000.0, 3000.0, t_max + 35.0],
+            )
+        }
+        ModelKind::IrreversibleScaled => {
+            let ts = tstar_from_tpeak(tm_guess, 400.0, ctx.rate_c_min);
+            (
+                vec![1.0, dh_est, 400.0, ts],
+                vec![0.01, 10.0, 20.0, t_min - 5.0],
+                vec![20.0, 5000.0, 3000.0, t_max + 35.0],
+            )
+        }
+        ModelKind::IrreversibleTwoStep => {
+            let tms = detect_peak_temperatures(t_c, cp_ex, 2);
+            let ts1 = tstar_from_tpeak(tms[0], 320.0, ctx.rate_c_min);
+            let ts2 = tstar_from_tpeak(tms[1], 380.0, ctx.rate_c_min);
+            (
+                vec![dh_est * 0.45, 320.0, ts1, dh_est * 0.55, 380.0, ts2],
+                vec![10.0, 20.0, t_min - 5.0, 10.0, 20.0, t_min - 5.0],
+                vec![5000.0, 3000.0, t_max + 35.0, 5000.0, 3000.0, t_max + 35.0],
+            )
+        }
         ModelKind::LumryEyring => (
             vec![dh_est, tm_guess, 400.0, tm_guess + 5.0],
             vec![10.0, t_min - 5.0, 20.0, t_min - 5.0],
@@ -845,7 +1197,10 @@ pub fn fit_model(
             params[2 * idx] = dh;
             params[2 * idx + 1] = tm;
         }
-    } else if kind == ModelKind::MultiTwoStateScaled2 {
+    } else if matches!(
+        kind,
+        ModelKind::MultiTwoStateScaled2 | ModelKind::MultiTwoStateScaled3
+    ) {
         let mut triples: Vec<(f64, f64, f64)> = params
             .chunks_exact(3)
             .map(|c| (c[0], c[1], c[2]))
@@ -910,7 +1265,7 @@ pub fn fit_model(
         f64::INFINITY
     };
 
-    let components_full = eval_components(kind, t_full, &params);
+    let components_full = eval_components(kind, t_full, &params, ctx);
 
     Ok(FitResult {
         kind,
@@ -1138,5 +1493,99 @@ mod tests {
         assert_eq!(peaks.len(), 2);
         assert!((peaks[0] - 56.0).abs() < 1.5, "p0={}", peaks[0]);
         assert!((peaks[1] - 74.0).abs() < 1.5, "p1={}", peaks[1]);
+    }
+
+    #[test]
+    fn three_state_sequential_recovers_params_and_conserves_enthalpy() {
+        let t: Vec<f64> = (0..500).map(|i| 30.0 + (i as f64) * 0.14).collect();
+        let (y, c1, c2) = eval_three_state_sequential_parts(&t, 260.0, 56.0, 380.0, 73.0);
+        for i in 0..t.len() {
+            assert!((y[i] - (c1[i] + c2[i])).abs() < 1e-6);
+        }
+        let dh_cal = trapz(&t, &y) / 1000.0;
+        assert!((dh_cal - 640.0).abs() < 2.0, "dH_cal={dh_cal}");
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let (p0, lo, hi) = default_guess_and_bounds(ModelKind::ThreeStateSequential, &t, &y, &ctx);
+        let res = fit_model(
+            ModelKind::ThreeStateSequential,
+            &t,
+            &y,
+            None,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!(res.r_squared > 0.9999, "R2={}", res.r_squared);
+        assert!((res.params[1] - 56.0).abs() < 0.1, "Tm1={}", res.params[1]);
+        assert!((res.params[3] - 73.0).abs() < 0.1, "Tm2={}", res.params[3]);
+    }
+
+    #[test]
+    fn dimer_dissociation_fits_and_is_overflow_safe() {
+        let t: Vec<f64> = (0..500).map(|i| 30.0 + (i as f64) * 0.14).collect();
+        let y = eval_dimer_dissociation(&t, 520.0, 68.0);
+        let dh_cal = trapz(&t, &y) / 1000.0;
+        assert!((dh_cal - 520.0).abs() < 2.5, "dH_cal={dh_cal}");
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let (p0, lo, hi) = default_guess_and_bounds(ModelKind::DimerDissociation, &t, &y, &ctx);
+        let res = fit_model(
+            ModelKind::DimerDissociation,
+            &t,
+            &y,
+            None,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!(res.r_squared > 0.9999, "R2={}", res.r_squared);
+        assert!((res.params[0] - 520.0).abs() < 0.5, "dH={}", res.params[0]);
+        assert!((res.params[1] - 68.0).abs() < 0.05, "Tm={}", res.params[1]);
+        let ext = eval_dimer_dissociation(&[-50.0, 0.0, 70.0, 200.0, 500.0], 50_000.0, 68.0);
+        assert!(ext.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    #[test]
+    fn irreversible_two_step_conserves_enthalpy_and_fits() {
+        let t: Vec<f64> = (0..500).map(|i| 30.0 + (i as f64) * 0.14).collect();
+        let (y, c1, c2) =
+            eval_irreversible_two_step_parts(&t, 240.0, 300.0, 54.0, 360.0, 360.0, 72.0, 1.0);
+        for i in 0..t.len() {
+            assert!((y[i] - (c1[i] + c2[i])).abs() < 1e-9);
+        }
+        let dh_cal = trapz(&t, &y) / 1000.0;
+        assert!((dh_cal - 600.0).abs() < 3.0, "dH_cal={dh_cal}");
+        let ctx = FitContext {
+            rate_c_min: 1.0,
+            num_residues: 129,
+            q_water: 16.0,
+        };
+        let (p0, lo, hi) = default_guess_and_bounds(ModelKind::IrreversibleTwoStep, &t, &y, &ctx);
+        let res = fit_model(
+            ModelKind::IrreversibleTwoStep,
+            &t,
+            &y,
+            None,
+            &p0,
+            &lo,
+            &hi,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!(res.r_squared > 0.9995, "R2={}", res.r_squared);
     }
 }

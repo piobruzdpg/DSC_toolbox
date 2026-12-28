@@ -1,13 +1,142 @@
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use chrono::Local;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{FitResult, ModelKind};
 use crate::processing::{gibbs_helmholtz, BaselineMethod, ProcessedData};
-use crate::readers::{SignalUnit, TempUnit};
+use crate::readers::{RawScan, SignalUnit, TempUnit};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayCurve {
+    pub name: String,
+    pub y_unit_label: String,
+    pub temp_c: Vec<f64>,
+    pub y: Vec<f64>,
+    pub visible: bool,
+    pub y_offset: f64,
+    pub color_idx: usize,
+    #[serde(default)]
+    pub mw_kda: Option<f64>,
+    #[serde(default)]
+    pub conc_mg_ml: Option<f64>,
+    #[serde(default)]
+    pub cell_volume_ul: Option<f64>,
+    #[serde(default)]
+    pub rate_c_min: Option<f64>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// Self-contained pre-analysis DSC project (`.dscproj`, gzipped JSON).
+/// Embeds raw scans, overlay curves, and experimental metadata without requiring
+/// original `.dsc`/`.csc` files on disk or storing analysis results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DscProjectFile {
+    pub version: String,
+    pub sample_scans: Vec<RawScan>,
+    pub sample_idx: usize,
+    pub buffer_scans: Vec<RawScan>,
+    pub buffer_idx: usize,
+    pub use_sample_scan_as_buffer: bool,
+    pub buffer_from_sample_idx: usize,
+    pub sample_temp_unit: TempUnit,
+    pub sample_signal_unit: SignalUnit,
+    pub mw_kda: String,
+    pub vol_ml: String,
+    pub conc_mg_ml: String,
+    pub rate_c_min: String,
+    pub num_residues: String,
+    pub q_water: String,
+    #[serde(default)]
+    pub overlay_curves: Vec<OverlayCurve>,
+}
+
+fn sanitize_scan_for_json(scan: &mut RawScan) {
+    let finite_or_zero = |v: &mut [f64]| {
+        for x in v.iter_mut() {
+            if !x.is_finite() {
+                *x = 0.0;
+            }
+        }
+    };
+    if scan.pressure_atm.iter().all(|v| !v.is_finite()) {
+        scan.pressure_atm.clear();
+    } else {
+        finite_or_zero(&mut scan.pressure_atm);
+    }
+    if scan.time_s.iter().all(|v| !v.is_finite()) {
+        scan.time_s.clear();
+    } else {
+        finite_or_zero(&mut scan.time_s);
+    }
+    finite_or_zero(&mut scan.temp_c);
+    finite_or_zero(&mut scan.signal);
+}
+
+pub fn save_dsc_project(path: &Path, proj: &DscProjectFile) -> Result<(), String> {
+    let mut clean = proj.clone();
+    for s in &mut clean.sample_scans {
+        sanitize_scan_for_json(s);
+    }
+    for s in &mut clean.buffer_scans {
+        sanitize_scan_for_json(s);
+    }
+    for c in &mut clean.overlay_curves {
+        for x in &mut c.temp_c {
+            if !x.is_finite() {
+                *x = 0.0;
+            }
+        }
+        for y in &mut c.y {
+            if !y.is_finite() {
+                *y = 0.0;
+            }
+        }
+        if !c.y_offset.is_finite() {
+            c.y_offset = 0.0;
+        }
+    }
+    let f = File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = GzEncoder::new(BufWriter::new(f), Compression::fast());
+    serde_json::to_writer(&mut enc, &clean).map_err(|e| e.to_string())?;
+    enc.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn load_dsc_project(path: &Path) -> Result<DscProjectFile, String> {
+    let f = File::open(path).map_err(|e| e.to_string())?;
+    let mut dec = GzDecoder::new(f);
+    let mut text = String::new();
+    dec.read_to_string(&mut text)
+        .map_err(|e| format!("Invalid .dscproj archive: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("Invalid .dscproj JSON: {e}"))
+}
+
+pub fn save_overlay_csv(path: &Path, curves: &[OverlayCurve]) -> Result<(), String> {
+    let f = File::create(path).map_err(|e| e.to_string())?;
+    let mut w = BufWriter::new(f);
+    writeln!(w, "Curve,Temp [C],Signal,Offset,Signal+Offset,Unit").map_err(|e| e.to_string())?;
+    for c in curves.iter().filter(|c| c.visible) {
+        let cname = csv_escape(&c.name);
+        let unit = csv_escape(&c.y_unit_label);
+        for (&t, &y) in c.temp_c.iter().zip(c.y.iter()) {
+            writeln!(
+                w,
+                "{cname},{t:.6},{y:.6},{:.6},{:.6},{unit}",
+                c.y_offset,
+                y + c.y_offset
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedResultRow {
@@ -100,7 +229,7 @@ pub fn save_full_report(
         let f = File::create(format!("{p_str}_Summary.csv")).map_err(|e| e.to_string())?;
         let mut w = BufWriter::new(f);
         writeln!(w, "Key,Value").map_err(|e| e.to_string())?;
-        writeln!(w, "Software,DSC Toolbox 2.1.0").map_err(|e| e.to_string())?;
+        writeln!(w, "Software,DSC Toolbox 2.2.0").map_err(|e| e.to_string())?;
         writeln!(w, "Date,{}", Local::now().format("%Y-%m-%d %H:%M:%S"))
             .map_err(|e| e.to_string())?;
         writeln!(w, "Sample,{}", csv_escape(sample_label)).map_err(|e| e.to_string())?;
@@ -224,4 +353,72 @@ pub fn save_results_table(path: &Path, rows: &[SavedResultRow]) -> Result<(), St
         .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dscproj_round_trip_handles_nan_ascii_metadata() {
+        let scan = RawScan {
+            label: "ASCII scan".into(),
+            source_path: "sample.csv".into(),
+            step_index: 0,
+            is_heating: true,
+            rate_c_min: Some(1.0),
+            lower_temp: Some(20.0),
+            upper_temp: Some(90.0),
+            cell_volume_ul: Some(299.0),
+            conc_mg_ml: Some(2.0),
+            mol_weight_kda: Some(14.307),
+            comment: "test".into(),
+            temp_c: vec![20.0, 50.0, 90.0],
+            signal: vec![0.1, 1.5, 0.2],
+            pressure_atm: vec![f64::NAN, f64::NAN, f64::NAN],
+            time_s: vec![f64::NAN, f64::NAN, f64::NAN],
+            default_unit: SignalUnit::MicroWatt,
+        };
+        let proj = DscProjectFile {
+            version: "2.2.0".into(),
+            sample_scans: vec![scan],
+            sample_idx: 0,
+            buffer_scans: Vec::new(),
+            buffer_idx: 0,
+            use_sample_scan_as_buffer: false,
+            buffer_from_sample_idx: 0,
+            sample_temp_unit: TempUnit::Celsius,
+            sample_signal_unit: SignalUnit::MicroWatt,
+            mw_kda: "14.307".into(),
+            vol_ml: "0.299".into(),
+            conc_mg_ml: "2.0".into(),
+            rate_c_min: "1.0".into(),
+            num_residues: "129".into(),
+            q_water: "16.0".into(),
+            overlay_curves: vec![OverlayCurve {
+                name: "Buffer 1".into(),
+                y_unit_label: "µW".into(),
+                temp_c: vec![20.0, 50.0],
+                y: vec![0.0, 0.1],
+                visible: true,
+                y_offset: 0.5,
+                color_idx: 0,
+                mw_kda: None,
+                conc_mg_ml: None,
+                cell_volume_ul: Some(299.0),
+                rate_c_min: Some(1.0),
+                comment: String::new(),
+            }],
+        };
+        let tmp = std::env::temp_dir().join("dsc_toolbox_roundtrip_test.dscproj");
+        save_dsc_project(&tmp, &proj).expect("save .dscproj");
+        let loaded = load_dsc_project(&tmp).expect("load .dscproj");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.sample_scans.len(), 1);
+        assert!(loaded.sample_scans[0].pressure_atm.is_empty());
+        assert!(loaded.sample_scans[0].time_s.is_empty());
+        assert_eq!(loaded.overlay_curves.len(), 1);
+        assert_eq!(loaded.overlay_curves[0].cell_volume_ul, Some(299.0));
+        assert!((loaded.overlay_curves[0].y_offset - 0.5).abs() < 1e-12);
+    }
 }

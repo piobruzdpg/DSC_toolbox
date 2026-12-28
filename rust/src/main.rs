@@ -12,7 +12,8 @@ use egui_plot::{HLine, Legend, Line, LineStyle, Plot, PlotPoints, VLine};
 use rfd::FileDialog;
 
 use io_export::{
-    load_session, save_full_report, save_results_table, save_session, SavedResultRow, SessionState,
+    load_dsc_project, load_session, save_dsc_project, save_full_report, save_overlay_csv,
+    save_results_table, save_session, DscProjectFile, OverlayCurve, SavedResultRow, SessionState,
 };
 use models::{default_guess_and_bounds, eval_components, eval_model, fit_model, FitContext, FitResult, ModelKind};
 use processing::{
@@ -30,6 +31,7 @@ enum ViewTab {
     Fit,
     Gibbs,
     Table,
+    Overlay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +158,44 @@ fn param_drag_speed(name: &str) -> f64 {
     }
 }
 
+/// Colorblind-friendly categorical palette for multi-curve overlay comparison.
+fn overlay_color(idx: usize) -> egui::Color32 {
+    const PALETTE: [egui::Color32; 8] = [
+        egui::Color32::from_rgb(31, 119, 180),  // blue
+        egui::Color32::from_rgb(230, 126, 34),  // orange
+        egui::Color32::from_rgb(46, 160, 67),   // green
+        egui::Color32::from_rgb(214, 64, 69),   // red
+        egui::Color32::from_rgb(148, 103, 189), // purple
+        egui::Color32::from_rgb(23, 162, 184),  // cyan
+        egui::Color32::from_rgb(188, 143, 0),   // ochre
+        egui::Color32::from_rgb(227, 119, 194), // magenta
+    ];
+    PALETTE[idx % PALETTE.len()]
+}
+
+fn interp_sorted(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
+    let n = xs.len().min(ys.len());
+    if n < 2 || x < xs[0] || x > xs[n - 1] {
+        return None;
+    }
+    let idx = xs[..n].partition_point(|&v| v < x);
+    if idx == 0 {
+        return Some(ys[0]);
+    }
+    if idx >= n {
+        return Some(ys[n - 1]);
+    }
+    let x0 = xs[idx - 1];
+    let x1 = xs[idx];
+    let dx = x1 - x0;
+    if dx.abs() < 1e-12 {
+        Some(ys[idx])
+    } else {
+        let t = (x - x0) / dx;
+        Some(ys[idx - 1] + t * (ys[idx] - ys[idx - 1]))
+    }
+}
+
 struct DscApp {
     // Loaded files & scans
     sample_path: Option<String>,
@@ -212,6 +252,11 @@ struct DscApp {
     processed: Option<ProcessedData>,
     fit_result: Option<FitResult>,
     results_table: Vec<SavedResultRow>,
+
+    // Multi-curve comparison overlay
+    overlay_curves: Vec<OverlayCurve>,
+    overlay_subtract_first: bool,
+    overlay_next_color: usize,
 
     // UI state
     active_tab: ViewTab,
@@ -271,6 +316,9 @@ impl Default for DscApp {
             processed: None,
             fit_result: None,
             results_table: Vec::new(),
+            overlay_curves: Vec::new(),
+            overlay_subtract_first: false,
+            overlay_next_color: 0,
             active_tab: ViewTab::Raw,
             pick_mode: PickMode::None,
             pick_first_t: None,
@@ -1039,7 +1087,7 @@ impl DscApp {
             return;
         };
         let state = SessionState {
-            version: "2.1.1".into(),
+            version: "2.2.0".into(),
             sample_path: self.sample_path.clone(),
             sample_scan_idx: self.sample_idx,
             buffer_path: self.buffer_path.clone(),
@@ -1186,6 +1234,271 @@ impl DscApp {
             self.status_msg = format!("First point: {temp_clicked:.2} °C — click second boundary.");
         }
     }
+    fn add_raw_scan_to_overlay(&mut self, scan: &RawScan, prefix: &str) {
+        let name = if prefix.is_empty() {
+            format!("{} {}", scan.label, scan.direction_str())
+        } else {
+            format!("{prefix}: {} {}", scan.label, scan.direction_str())
+        };
+        let color_idx = self.overlay_next_color;
+        self.overlay_next_color = self.overlay_next_color.wrapping_add(1);
+        self.overlay_curves.push(OverlayCurve {
+            name,
+            y_unit_label: scan.default_unit.short().to_string(),
+            temp_c: scan.temp_c.clone(),
+            y: scan.signal.clone(),
+            visible: true,
+            y_offset: 0.0,
+            color_idx,
+            mw_kda: scan.mol_weight_kda,
+            conc_mg_ml: scan.conc_mg_ml,
+            cell_volume_ul: scan.cell_volume_ul,
+            rate_c_min: scan.rate_c_min,
+            comment: scan.comment.clone(),
+        });
+    }
+
+    fn add_processed_cp_to_overlay(&mut self) {
+        let Some(ref proc_data) = self.processed else {
+            self.status_msg = "Subtract buffer first to add Cp_excess to Overlay.".into();
+            return;
+        };
+        let base_lbl = self
+            .current_sample()
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| "Sample".into());
+        let color_idx = self.overlay_next_color;
+        self.overlay_next_color = self.overlay_next_color.wrapping_add(1);
+        self.overlay_curves.push(OverlayCurve {
+            name: format!("{base_lbl} (Cp_ex)"),
+            y_unit_label: "J/(mol·K)".into(),
+            temp_c: proc_data.temp_cp.clone(),
+            y: proc_data.cp_excess.clone(),
+            visible: true,
+            y_offset: 0.0,
+            color_idx,
+            mw_kda: parse_f64_pl(&self.mw_kda_str),
+            conc_mg_ml: parse_f64_pl(&self.conc_mg_ml_str),
+            cell_volume_ul: parse_f64_pl(&self.vol_ml_str).map(|v| v * 1000.0),
+            rate_c_min: parse_f64_pl(&self.rate_c_min_str),
+            comment: String::new(),
+        });
+        self.active_tab = ViewTab::Overlay;
+        self.reset_plots = true;
+        self.status_msg = format!(
+            "Added Cp_excess to Overlay ({} curves total).",
+            self.overlay_curves.len()
+        );
+    }
+
+    fn add_files_to_overlay_dialog(&mut self) {
+        let Some(paths) = FileDialog::new()
+            .set_title("Add Scans to Overlay")
+            .add_filter(
+                "DSC, CSC & Text Files",
+                &["dsc", "DSC", "csc", "CSC", "csv", "CSV", "txt", "TXT", "tsv", "TSV"],
+            )
+            .add_filter("All Files", &["*"])
+            .pick_files()
+        else {
+            return;
+        };
+        let mut added = 0usize;
+        let mut errors = Vec::new();
+        for p in paths {
+            match read_dsc_or_ascii(&p, self.sample_temp_unit, self.sample_signal_unit) {
+                Ok(scans) => {
+                    let fname = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let heating: Vec<RawScan> = scans.iter().filter(|s| s.is_heating).cloned().collect();
+                    let chosen = if heating.is_empty() { scans } else { heating };
+                    for s in &chosen {
+                        self.add_raw_scan_to_overlay(s, &fname);
+                        added += 1;
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if added > 0 {
+            self.active_tab = ViewTab::Overlay;
+            self.reset_plots = true;
+            self.status_msg = format!(
+                "Added {added} curve(s) to Overlay ({} total).",
+                self.overlay_curves.len()
+            );
+        }
+        if !errors.is_empty() {
+            self.error_msg = Some(errors.join("\n"));
+        }
+    }
+
+    fn auto_stack_overlay(&mut self) {
+        let spans: Vec<f64> = self
+            .overlay_curves
+            .iter()
+            .filter(|c| c.visible && !c.y.is_empty())
+            .map(|c| {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for &v in &c.y {
+                    if v < lo {
+                        lo = v;
+                    }
+                    if v > hi {
+                        hi = v;
+                    }
+                }
+                (hi - lo).max(0.0)
+            })
+            .collect();
+        if spans.is_empty() {
+            return;
+        }
+        let max_span = spans.into_iter().fold(0.0_f64, f64::max);
+        let step = if max_span > 1e-9 { max_span * 0.65 } else { 1.0 };
+        let mut idx = 0usize;
+        for c in &mut self.overlay_curves {
+            if c.visible {
+                c.y_offset = (idx as f64) * step;
+                idx += 1;
+            }
+        }
+        self.reset_plots = true;
+        self.status_msg = format!("Auto-stacked {idx} visible curve(s) with step {step:.3}.");
+    }
+
+    fn export_overlay_dialog(&mut self) {
+        if self.overlay_curves.iter().all(|c| !c.visible) {
+            self.status_msg = "No visible overlay curves to export.".into();
+            return;
+        }
+        let Some(path) = FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .set_file_name("dsc_overlay.csv")
+            .save_file()
+        else {
+            return;
+        };
+        match save_overlay_csv(&path, &self.overlay_curves) {
+            Ok(()) => self.status_msg = format!("Exported overlay CSV to {}", path.display()),
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn save_dsc_project_dialog(&mut self) {
+        if self.sample_scans.is_empty() && self.buffer_scans.is_empty() && self.overlay_curves.is_empty() {
+            self.status_msg = "Nothing to save — load a scan or add overlay curves first.".into();
+            return;
+        }
+        let Some(path) = FileDialog::new()
+            .add_filter("DSC Toolbox Project", &["dscproj"])
+            .set_file_name("project.dscproj")
+            .save_file()
+        else {
+            return;
+        };
+        let proj = DscProjectFile {
+            version: "2.2.0".into(),
+            sample_scans: self.sample_scans.clone(),
+            sample_idx: self.sample_idx,
+            buffer_scans: self.buffer_scans.clone(),
+            buffer_idx: self.buffer_idx,
+            use_sample_scan_as_buffer: self.use_sample_scan_as_buffer,
+            buffer_from_sample_idx: self.buffer_from_sample_idx,
+            sample_temp_unit: self.sample_temp_unit,
+            sample_signal_unit: self.sample_signal_unit,
+            mw_kda: self.mw_kda_str.clone(),
+            vol_ml: self.vol_ml_str.clone(),
+            conc_mg_ml: self.conc_mg_ml_str.clone(),
+            rate_c_min: self.rate_c_min_str.clone(),
+            num_residues: self.num_residues_str.clone(),
+            q_water: self.q_water_str.clone(),
+            overlay_curves: self.overlay_curves.clone(),
+        };
+        let t0 = Instant::now();
+        match save_dsc_project(&path, &proj) {
+            Ok(()) => {
+                self.status_msg = format!(
+                    "Saved self-contained project {} ({} sample, {} buffer, {} overlay) in {:.0} ms.",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("project.dscproj"),
+                    proj.sample_scans.len(),
+                    proj.buffer_scans.len(),
+                    proj.overlay_curves.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
+
+    fn load_dsc_project_dialog(&mut self) {
+        let Some(path) = FileDialog::new()
+            .add_filter("DSC Toolbox Project", &["dscproj"])
+            .pick_file()
+        else {
+            return;
+        };
+        let t0 = Instant::now();
+        match load_dsc_project(&path) {
+            Ok(proj) => {
+                let n_s = proj.sample_scans.len();
+                let n_b = proj.buffer_scans.len();
+                let n_o = proj.overlay_curves.len();
+                self.sample_path = Some(path.to_string_lossy().into_owned());
+                self.sample_scans = proj.sample_scans;
+                self.sample_idx = proj.sample_idx.min(self.sample_scans.len().saturating_sub(1));
+                self.buffer_path = if n_b > 0 {
+                    Some(path.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+                self.buffer_scans = proj.buffer_scans;
+                self.buffer_idx = proj.buffer_idx.min(self.buffer_scans.len().saturating_sub(1));
+                self.use_sample_scan_as_buffer = proj.use_sample_scan_as_buffer;
+                self.buffer_from_sample_idx = proj
+                    .buffer_from_sample_idx
+                    .min(self.sample_scans.len().saturating_sub(1));
+                self.sample_temp_unit = proj.sample_temp_unit;
+                self.sample_signal_unit = proj.sample_signal_unit;
+                self.mw_kda_str = proj.mw_kda;
+                self.vol_ml_str = proj.vol_ml;
+                self.conc_mg_ml_str = proj.conc_mg_ml;
+                self.rate_c_min_str = proj.rate_c_min;
+                self.num_residues_str = proj.num_residues;
+                self.q_water_str = proj.q_water;
+                self.overlay_curves = proj.overlay_curves;
+                self.overlay_next_color = self
+                    .overlay_curves
+                    .iter()
+                    .map(|c| c.color_idx + 1)
+                    .max()
+                    .unwrap_or(0);
+                self.metadata_missing_mw = false;
+                self.metadata_missing_conc = false;
+                self.metadata_warning = None;
+                self.conc_hint_mg_ml = None;
+                self.processed = None;
+                self.fit_result = None;
+                if !self.sample_scans.is_empty() {
+                    self.suggest_temp_ranges_from_sample();
+                    self.active_tab = ViewTab::Raw;
+                } else if !self.overlay_curves.is_empty() {
+                    self.active_tab = ViewTab::Overlay;
+                }
+                self.reset_plots = true;
+                self.status_msg = format!(
+                    "Loaded project {} ({n_s} sample, {n_b} buffer, {n_o} overlay) in {:.0} ms.",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("project.dscproj"),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Err(e) => self.error_msg = Some(e),
+        }
+    }
 }
 
 impl eframe::App for DscApp {
@@ -1222,14 +1535,14 @@ impl eframe::App for DscApp {
                 });
         }
         if self.show_about {
-            egui::Window::new("About DSC Toolbox 2.1.1")
+            egui::Window::new("About DSC Toolbox 2.2.0")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new("DSC Toolbox v2.1.1 (Rust Edition)").strong());
-                    ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), & ASCII");
-                    ui.label("Models: Two-State, Two-State+ΔCp, 2×/3× Deconvolution, Irreversible, Lumry–Eyring, Zimm–Bragg");
+                    ui.label(egui::RichText::new("DSC Toolbox v2.2.0 (Rust Edition)").strong());
+                    ui.label("Native reader for TA Instruments / CSC Nano DSC (.dsc), NanoAnalyze (.csc), .dscproj & ASCII");
+                    ui.label("19 models: Two-State, Scaled (Aw), ΔCp, 2×/3× Deconv., 3-State Seq., Dimer, Irreversible, 2-Step Irrev., Lumry–Eyring, Zimm–Bragg");
                     ui.add_space(4.0);
                     ui.label("Author: Piotr Bruździak, Gdańsk University of Technology");
                     ui.label("Contact: piotr.bruzdziak@pg.edu.pl");
@@ -1264,7 +1577,7 @@ impl eframe::App for DscApp {
             .min_width(275.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("DSC Toolbox 2.1.1");
+                    ui.heading("DSC Toolbox 2.2.0");
                     ui.separator();
 
                     // 1. Data Loading
@@ -1735,6 +2048,22 @@ impl eframe::App for DscApp {
                                     self.load_session_dialog();
                                 }
                             });
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("Save Project (.dscproj)")
+                                    .on_hover_text("Save self-contained gzipped project with raw sample, buffer, overlay curves, and experimental metadata")
+                                    .clicked()
+                                {
+                                    self.save_dsc_project_dialog();
+                                }
+                                if ui
+                                    .button("Open Project")
+                                    .on_hover_text("Open a self-contained .dscproj project archive")
+                                    .clicked()
+                                {
+                                    self.load_dsc_project_dialog();
+                                }
+                            });
                         });
                 });
             });
@@ -1750,6 +2079,11 @@ impl eframe::App for DscApp {
                     &mut self.active_tab,
                     ViewTab::Table,
                     format!("5. Results ({})", self.results_table.len()),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    ViewTab::Overlay,
+                    format!("6. Overlay ({})", self.overlay_curves.len()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Reset Zoom").clicked() {
@@ -2010,7 +2344,7 @@ impl eframe::App for DscApp {
                                                 .style(LineStyle::Dashed { length: 6.0 })
                                                 .width(1.6_f32),
                                         );
-                                        for (nm, comp) in eval_components(self.model_kind, &t_prev, &p0_vals) {
+                                        for (nm, comp) in eval_components(self.model_kind, &t_prev, &p0_vals, &ctx) {
                                             let cp_pts: PlotPoints = t_prev
                                                 .iter()
                                                 .zip(comp.iter())
@@ -2180,6 +2514,206 @@ impl eframe::App for DscApp {
                         }
                     });
                 }
+                ViewTab::Overlay => {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!self.sample_scans.is_empty(), egui::Button::new("+ Sample"))
+                            .clicked()
+                        {
+                            if let Some(s) = self.current_sample().cloned() {
+                                self.add_raw_scan_to_overlay(&s, "Sample");
+                                self.reset_plots = true;
+                            }
+                        }
+                        if ui
+                            .add_enabled(!self.sample_scans.is_empty(), egui::Button::new("+ Sample heat"))
+                            .on_hover_text("Add all heating scans from the currently loaded sample file")
+                            .clicked()
+                        {
+                            let scans: Vec<RawScan> = self
+                                .sample_scans
+                                .iter()
+                                .filter(|s| s.is_heating)
+                                .cloned()
+                                .collect();
+                            let n = scans.len();
+                            for s in &scans {
+                                self.add_raw_scan_to_overlay(s, "Sample");
+                            }
+                            if n > 0 {
+                                self.reset_plots = true;
+                                self.status_msg = format!("Added {n} heating scan(s) to Overlay.");
+                            }
+                        }
+                        if ui
+                            .add_enabled(self.current_buffer().is_some(), egui::Button::new("+ Buffer"))
+                            .clicked()
+                        {
+                            if let Some(b) = self.current_buffer().cloned() {
+                                self.add_raw_scan_to_overlay(&b, "Buffer");
+                                self.reset_plots = true;
+                            }
+                        }
+                        if ui
+                            .add_enabled(self.processed.is_some(), egui::Button::new("+ Cp_ex"))
+                            .on_hover_text("Add the current buffer-subtracted excess Cp curve")
+                            .clicked()
+                        {
+                            self.add_processed_cp_to_overlay();
+                        }
+                        if ui.button("Add file(s)...").clicked() {
+                            self.add_files_to_overlay_dialog();
+                        }
+                        ui.separator();
+                        if ui.button("Auto-stack").clicked() {
+                            self.auto_stack_overlay();
+                        }
+                        if ui.button("Zero Y").clicked() {
+                            for c in &mut self.overlay_curves {
+                                c.y_offset = 0.0;
+                            }
+                            self.reset_plots = true;
+                        }
+                        ui.checkbox(&mut self.overlay_subtract_first, "Subtract 1st")
+                            .on_hover_text("Subtract the first visible curve (interpolated onto each curve's temperature grid) to inspect drift/differences");
+                        if ui.button("Export CSV").clicked() {
+                            self.export_overlay_dialog();
+                        }
+                        if ui.button("Clear").clicked() {
+                            self.overlay_curves.clear();
+                            self.reset_plots = true;
+                        }
+                    });
+                    ui.separator();
+
+                    let plot_height = (ui.available_height() - 170.0).max(240.0);
+                    let ref_curve: Option<(Vec<f64>, Vec<f64>)> = if self.overlay_subtract_first {
+                        self.overlay_curves
+                            .iter()
+                            .find(|c| c.visible && c.temp_c.len() >= 2 && c.y.len() >= 2)
+                            .map(|c| (c.temp_c.clone(), c.y.clone()))
+                    } else {
+                        None
+                    };
+                    let y_lbl = if self.overlay_subtract_first {
+                        "ΔSignal (vs 1st)"
+                    } else {
+                        "Signal + Offset"
+                    };
+
+                    make_dsc_plot("overlay_plot", self.reset_plots, true)
+                        .height(plot_height)
+                        .x_axis_label("Temperature [°C]")
+                        .y_axis_label(y_lbl)
+                        .legend(Legend::default())
+                        .show(ui, |plot_ui| {
+                            handle_right_drag_pan(plot_ui);
+                            for c in &self.overlay_curves {
+                                if !c.visible || c.temp_c.len() < 2 || c.y.len() < 2 {
+                                    continue;
+                                }
+                                let (tx, ty): (Vec<f64>, Vec<f64>) = if let Some((ref rx, ref ry)) = ref_curve {
+                                    let mut ox = Vec::with_capacity(c.temp_c.len());
+                                    let mut oy = Vec::with_capacity(c.y.len());
+                                    for (&t, &v) in c.temp_c.iter().zip(c.y.iter()) {
+                                        if let Some(rv) = interp_sorted(rx, ry, t) {
+                                            ox.push(t);
+                                            oy.push((v - rv) + c.y_offset);
+                                        }
+                                    }
+                                    (ox, oy)
+                                } else {
+                                    (
+                                        c.temp_c.clone(),
+                                        c.y.iter().map(|&v| v + c.y_offset).collect(),
+                                    )
+                                };
+                                if tx.len() < 2 {
+                                    continue;
+                                }
+                                let ds = downsample_lttb(&tx, &ty, MAX_PLOT_POINTS);
+                                plot_ui.line(
+                                    Line::new(PlotPoints::new(ds))
+                                        .name(&c.name)
+                                        .color(overlay_color(c.color_idx))
+                                        .width(1.5_f32),
+                                );
+                            }
+                        });
+
+                    ui.separator();
+                    if self.overlay_curves.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No overlay curves yet. Add scans from Sample/Buffer, 'Add file(s)...', or '+ Overlay' in CSC Project Explorer.",
+                            )
+                            .weak(),
+                        );
+                    } else {
+                        let mut remove_idx: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("overlay_list_scroll")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                egui::Grid::new("overlay_curves_grid")
+                                    .striped(true)
+                                    .spacing([10.0, 3.0])
+                                    .show(ui, |ui| {
+                                        for h in ["Show", "", "Name", "Pts / Unit", "Meta", "Y Offset", ""] {
+                                            ui.label(egui::RichText::new(h).strong().small());
+                                        }
+                                        ui.end_row();
+                                        for (idx, c) in self.overlay_curves.iter_mut().enumerate() {
+                                            ui.checkbox(&mut c.visible, "");
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(12.0, 12.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                2.0,
+                                                overlay_color(c.color_idx),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut c.name)
+                                                    .desired_width(240.0),
+                                            );
+                                            ui.label(format!("{} · {}", c.temp_c.len(), c.y_unit_label));
+                                            let mut meta_parts = Vec::new();
+                                            if let Some(mw) = c.mw_kda {
+                                                meta_parts.push(format!("{mw:.2} kDa"));
+                                            }
+                                            if let Some(conc) = c.conc_mg_ml {
+                                                meta_parts.push(format!("{conc:.2} mg/mL"));
+                                            }
+                                            if let Some(vol) = c.cell_volume_ul {
+                                                meta_parts.push(format!("{:.3} mL", vol / 1000.0));
+                                            }
+                                            if let Some(r) = c.rate_c_min {
+                                                meta_parts.push(format!("{r:.2} °C/m"));
+                                            }
+                                            ui.label(if meta_parts.is_empty() {
+                                                "—".into()
+                                            } else {
+                                                meta_parts.join(" · ")
+                                            });
+                                            ui.add(
+                                                egui::DragValue::new(&mut c.y_offset)
+                                                    .speed(0.5)
+                                                    .max_decimals(3),
+                                            );
+                                            if ui.small_button("×").clicked() {
+                                                remove_idx = Some(idx);
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        if let Some(i) = remove_idx {
+                            self.overlay_curves.remove(i);
+                        }
+                    }
+                }
             }
 
             if let Some(t) = clicked_temp {
@@ -2192,6 +2726,8 @@ impl eframe::App for DscApp {
         if self.show_csc_explorer && self.csc_project.is_some() {
             let mut action_load_sample: Option<usize> = None;
             let mut action_load_buffer: Option<usize> = None;
+            let mut action_add_overlay: Option<usize> = None;
+            let mut action_add_folder_heating_overlay = false;
             let mut action_import_results = false;
             let mut action_save_project = false;
             let mut close_win = false;
@@ -2223,8 +2759,15 @@ impl eframe::App for DscApp {
                                 ));
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Save Session (.json)").clicked() {
+                                if ui.button("Save Project (.dscproj)").clicked() {
                                     action_save_project = true;
+                                }
+                                if ui
+                                    .button("+ Heating -> Overlay")
+                                    .on_hover_text("Add all heating scans from the selected folder (or all folders) to tab 6 Overlay")
+                                    .clicked()
+                                {
+                                    action_add_folder_heating_overlay = true;
                                 }
                                 if ui
                                     .button("Import Saved Results -> Table")
@@ -2311,6 +2854,9 @@ impl eframe::App for DscApp {
                                                 if ui.small_button("Buffer").clicked() {
                                                     action_load_buffer = Some(idx);
                                                 }
+                                                if ui.small_button("+ Overlay").clicked() {
+                                                    action_add_overlay = Some(idx);
+                                                }
                                             });
                                             ui.label(&e.folder_name);
                                             ui.label(&e.scan_name);
@@ -2380,11 +2926,54 @@ impl eframe::App for DscApp {
             if let Some(idx) = action_load_buffer {
                 self.load_csc_entry_as_buffer(idx);
             }
+            if let Some(idx) = action_add_overlay {
+                if let Some(scan) = self
+                    .csc_project
+                    .as_ref()
+                    .and_then(|p| p.entries.get(idx))
+                    .map(|e| e.scan.clone())
+                {
+                    self.add_raw_scan_to_overlay(&scan, "CSC");
+                    self.active_tab = ViewTab::Overlay;
+                    self.reset_plots = true;
+                    self.status_msg = format!(
+                        "Added '{}' to Overlay ({} total).",
+                        scan.label,
+                        self.overlay_curves.len()
+                    );
+                }
+            }
+            if action_add_folder_heating_overlay {
+                let fid = self.csc_selected_folder_id;
+                let scans: Vec<RawScan> = self
+                    .csc_project
+                    .as_ref()
+                    .map(|p| {
+                        p.entries
+                            .iter()
+                            .filter(|e| fid.map(|f| e.folder_id == f).unwrap_or(true) && e.scan.is_heating)
+                            .map(|e| e.scan.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let n = scans.len();
+                for s in &scans {
+                    self.add_raw_scan_to_overlay(s, "CSC");
+                }
+                if n > 0 {
+                    self.active_tab = ViewTab::Overlay;
+                    self.reset_plots = true;
+                    self.status_msg = format!(
+                        "Added {n} heating scan(s) from .csc to Overlay ({} total).",
+                        self.overlay_curves.len()
+                    );
+                }
+            }
             if action_import_results {
                 self.import_csc_saved_results();
             }
             if action_save_project {
-                self.save_session_dialog();
+                self.save_dsc_project_dialog();
             }
         }
     }
@@ -2564,12 +3153,12 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
-            .with_title("DSC Toolbox 2.1.1 — Calorimetry Analyzer"),
+            .with_title("DSC Toolbox 2.2.0 — Calorimetry Analyzer"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "DSC Toolbox 2.1.1",
+        "DSC Toolbox 2.2.0",
         options,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx, true);
